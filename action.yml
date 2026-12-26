@@ -1,0 +1,19 @@
+name: Şimdilik
+description: Geçici kod susturmalarını denetle
+inputs:
+  komut:
+    description: Şimdilik komutu ve seçenekleri
+    default: denetle
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.14'
+    - name: Şimdilik komutunu çalıştır
+      shell: bash
+      env:
+        SIMDILIK_KOMUT: ${{ inputs.komut }}
+        PYTHONPATH: ${{ github.action_path }}/src
+      run: |
+        python -P -c 'import shlex, sys; from simdilik.cli import main; sys.exit(main(shlex.split(sys.argv[1])))' "$SIMDILIK_KOMUT"
