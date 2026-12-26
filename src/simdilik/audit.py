@@ -1,0 +1,274 @@
+import tomllib
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+
+from .records import deadline, record_path, validate_record
+from .repository import MAX_SIZE, is_record
+from .scanner import scan, supported
+
+
+@dataclass(frozen=True)
+class Issue:
+    path: str
+    line: int
+    description: str
+    remedy: str
+    identity: tuple
+
+    def show(self, prefix=""):
+        print(f"{prefix}{self.path}:{self.line}  {self.description}  {self.remedy}")
+
+
+@dataclass
+class Snapshot:
+    records: dict = field(default_factory=dict)
+    record_files: dict = field(default_factory=dict)
+    markers: list = field(default_factory=list)
+    suppressions: list = field(default_factory=list)
+    format_issues: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
+    scopes_by_file: dict = field(default_factory=dict)
+
+    def read_record(self, path, data):
+        self.record_files[path] = None
+        try:
+            if data is None or len(data) > MAX_SIZE:
+                raise ValueError("Kayıt normal bir dosya ve en fazla 1 MB olmalı.")
+            record = tomllib.loads(data.decode("utf-8"))
+            self.record_files[path] = record
+            validate_record(path, record)
+            self.records[record["id"]] = record
+        except (ValueError, RecursionError) as error:
+            self.format_issues.append(
+                Issue(
+                    path,
+                    getattr(error, "lineno", 1),
+                    f"Geçersiz kayıt: {error}",
+                    "Kayıt biçimini düzelt.",
+                    ("format", str(error)),
+                )
+            )
+
+    def read(self, path, data):
+        if is_record(path):
+            self.read_record(path, data)
+        elif supported(path):
+            source = scan(path, data)
+            self.markers.extend(source.markers)
+            self.suppressions.extend(source.suppressions)
+            self.scopes_by_file[path] = source.scopes
+            if source.warning:
+                self.warnings.append(source.warning)
+
+    def integrity_issues(self):
+        yield from self.format_issues
+        seen = set()
+        for marker in self.markers:
+            identifier = marker.identifier
+            seen.add(identifier)
+            record = self.records.get(identifier)
+            if record is None:
+                yield Issue(
+                    marker.path,
+                    marker.line,
+                    f"Kayıtsız işaret ({identifier}).",
+                    "İşaretin kimliğini düzelt veya `ekle` ile kayıt aç.",
+                    ("unknown", identifier),
+                )
+            elif "kapandi" in record:
+                yield Issue(
+                    marker.path,
+                    marker.line,
+                    f"Kapanmış kaydın işareti ({identifier}).",
+                    "İşareti ve susturmayı kaldır veya kalıcı gerekçe yaz.",
+                    ("closed", identifier),
+                )
+        for identifier, record in sorted(self.records.items()):
+            if "kapandi" not in record and identifier not in seen:
+                yield Issue(
+                    record_path(identifier),
+                    1,
+                    f"Açık kaydın kodda işareti yok ({identifier}).",
+                    "İşareti ekle veya `kapat` kullan.",
+                    ("missing", identifier),
+                )
+
+
+def working_snapshot(repo):
+    snapshot = Snapshot()
+    paths = set(repo.files())
+    directory = repo.root / ".simdilik"
+    if not directory.is_symlink():
+        paths.update(f".simdilik/{path.name}" for path in directory.glob("*.toml"))
+    for path in sorted(paths):
+        if not (is_record(path) or supported(path)):
+            continue
+        data = repo.read(path)
+        if data is not None or (is_record(path) and (repo.root / path).is_symlink()):
+            snapshot.read(path, data)
+    return snapshot
+
+
+def base_snapshot(repo, base):
+    snapshot = Snapshot()
+    entries = {
+        path: (oid, size)
+        for path, (oid, size) in sorted(repo.tree(base).items())
+        if is_record(path) or supported(path)
+    }
+    blobs = repo.blobs(
+        dict.fromkeys(oid for oid, size in entries.values() if size <= MAX_SIZE)
+    )
+    for path, (oid, size) in entries.items():
+        snapshot.read(path, bytes(blobs[oid]) if size <= MAX_SIZE else None)
+    return snapshot
+
+
+def history_issues(current, baseline):
+    for path in sorted(baseline.record_files.keys() - current.record_files.keys()):
+        yield Issue(
+            path,
+            1,
+            "Kayıt dosyası silinmiş.",
+            "Dosyayı geri getir ve `kapat` kullan.",
+            (),
+        )
+    for identifier, old in baseline.records.items():
+        path = record_path(identifier)
+        new = current.record_files.get(path)
+        if new is None:
+            continue
+        old_extensions = old.get("uzatma", [])
+        new_extensions = new.get("uzatma", [])
+        if (
+            any(old[key] != new.get(key) for key in ("id", "acildi", "bitis"))
+            or not isinstance(new_extensions, list)
+            or new_extensions[: len(old_extensions)] != old_extensions
+        ):
+            yield Issue(
+                path,
+                1,
+                "Kayıt tarihi veya uzatma geçmişi değişmiş.",
+                "Tarihi elle değiştirme, `uzat` kullan.",
+                (),
+            )
+        if "kapandi" in old and "kapandi" not in new:
+            yield Issue(
+                path,
+                1,
+                "Kapanmış kayıt yeniden açılmış.",
+                "`ekle` ile yeni kayıt aç.",
+                (),
+            )
+
+
+def suppression_issues(current, baseline, renames):
+    old_by_text = defaultdict(lambda: defaultdict(Counter))
+    for item in baseline.suppressions:
+        if item.unowned or item.identifiers:
+            path = renames.get(item.path, item.path)
+            old_by_text[path, item.text][item.scope][item.identifiers] += 1
+    old_fallback = {
+        renames.get(path, path)
+        for path, scopes in baseline.scopes_by_file.items()
+        if scopes is None
+    }
+
+    def take(item, identifiers, exact):
+        # None requests any marked suppression. An empty tuple requests an unowned one.
+        by_scope = old_by_text.get((item.path, item.text), {})
+        current_scopes = current.scopes_by_file[item.path]
+        if exact:
+            scopes = (item.scope,)
+        elif current_scopes is None or item.path in old_fallback:
+            scopes = tuple(by_scope)
+        else:
+            scopes = tuple(scope for scope in by_scope if scope not in current_scopes)
+        for scope in scopes:
+            counts = by_scope.get(scope)
+            if not counts:
+                continue
+            matched = (
+                identifiers
+                if identifiers is not None
+                else next((key for key in counts if key), None)
+            )
+            if matched not in counts:
+                continue
+            counts[matched] -= 1
+            if not counts[matched]:
+                del counts[matched]
+            if not counts:
+                del by_scope[scope]
+            return matched
+        return None
+
+    marked = [item for item in current.suppressions if item.identifiers]
+    unowned = [item for item in current.suppressions if item.unowned]
+    for exact in (True, False):
+        # Reserve retained IDs and diagnose exact matches before using weaker matches.
+        marked = [
+            item for item in marked if take(item, item.identifiers, exact) is None
+        ]
+        remaining = []
+        for item in unowned:
+            if take(item, (), exact) is not None:
+                continue
+            removed = take(item, None, exact)
+            if removed is None:
+                remaining.append(item)
+            else:
+                identifiers = ", ".join(removed)
+                yield suppression_issue(
+                    item, f"Susturmanın işareti kaldırılmış ({identifiers})."
+                )
+        unowned = remaining
+    for item in unowned:
+        yield suppression_issue(item, "Yeni sahipsiz susturma.")
+
+
+def suppression_issue(item, description):
+    return Issue(
+        item.path,
+        item.line,
+        description,
+        "Susturmayı kaldır, şimdilik işareti ekle veya kalıcı gerekçe yaz.",
+        (),
+    )
+
+
+def audit(repo, current, ref, today):
+    baseline = None
+    old_issues = Counter()
+    if ref is not None:
+        base = repo.merge_base(ref)
+        baseline = base_snapshot(repo, base)
+        renames = repo.renames(base)
+        old_issues.update(
+            (renames.get(issue.path, issue.path), issue.identity)
+            for issue in baseline.integrity_issues()
+        )
+
+    violations = []
+    for issue in current.integrity_issues():
+        key = (issue.path, issue.identity)
+        if old_issues[key]:
+            old_issues[key] -= 1
+            issue.show("Uyarı: ")
+        else:
+            violations.append(issue)
+    if baseline is not None:
+        violations.extend(history_issues(current, baseline))
+        violations.extend(suppression_issues(current, baseline, renames))
+
+    for issue in sorted(violations, key=lambda item: (item.path, item.line)):
+        issue.show()
+    unowned = sum(item.unowned for item in current.suppressions)
+    expired = sum(
+        "kapandi" not in record and deadline(record) < today
+        for record in current.records.values()
+    )
+    print(f"Sahipsiz susturma: {unowned}")
+    if expired:
+        print(f"Süresi dolmuş açık kayıt: {expired}")
+    return int(bool(violations))

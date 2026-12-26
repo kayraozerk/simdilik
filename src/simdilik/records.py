@@ -1,0 +1,129 @@
+import json
+import os
+import re
+import secrets
+from datetime import date, timedelta
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from .repository import RECORD_DIR, UsageError
+
+ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz"
+ID_PATTERN = f"[{ALPHABET}]{{4}}"
+FIELDS = ("id", "ne", "neden", "sahip", "acildi", "bitis", "bedel")
+CLOSURE = ("kapandi", "kapatan", "sonuc")
+EXTENSION = ("tarih", "yeni_bitis", "kim", "neden")
+
+
+def record_path(identifier):
+    return f"{RECORD_DIR}/{identifier}.toml"
+
+
+def new_id(directory):
+    while True:
+        identifier = "".join(secrets.choice(ALPHABET) for _ in range(4))
+        if not (directory / record_path(identifier)).exists():
+            return identifier
+
+
+def require_text(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} boş olmayan bir metin olmalı.")
+
+
+def require_date(value, field):
+    if type(value) is not date:
+        raise ValueError(f"{field} YYYY-AA-GG biçiminde bir tarih olmalı.")
+
+
+def validate_record(path, record):
+    for field in ("id", "ne", "neden", "sahip"):
+        require_text(record.get(field), field)
+    identifier = record["id"]
+    if not re.fullmatch(ID_PATTERN, identifier) or path != record_path(identifier):
+        raise ValueError("Kimlik geçersiz veya dosya adıyla uyuşmuyor.")
+    for field in ("acildi", "bitis"):
+        require_date(record.get(field), field)
+    if record["bitis"] < record["acildi"]:
+        raise ValueError("Bitiş, açılış tarihinden önce olamaz.")
+    if "bedel" in record and not isinstance(record["bedel"], str):
+        raise ValueError("bedel metin olmalı.")
+
+    extensions = record.get("uzatma", [])
+    if not isinstance(extensions, list):
+        raise ValueError("uzatma bir tablo dizisi olmalı.")
+    previous_end = record["bitis"]
+    previous_date = record["acildi"]
+    for extension in extensions:
+        if not isinstance(extension, dict):
+            raise ValueError("Her uzatma bir tablo olmalı.")
+        for field in ("tarih", "yeni_bitis"):
+            require_date(extension.get(field), field)
+        for field in ("kim", "neden"):
+            require_text(extension.get(field), field)
+        changed, deadline = extension["tarih"], extension["yeni_bitis"]
+        if changed < previous_date or deadline <= max(previous_end, changed):
+            raise ValueError("Uzatmanın tarihi veya yeni bitişi geçersiz.")
+        previous_date, previous_end = changed, deadline
+
+    if any(field in record for field in CLOSURE):
+        require_date(record.get("kapandi"), "kapandi")
+        require_text(record.get("kapatan"), "kapatan")
+        if not isinstance(record.get("sonuc"), str):
+            raise ValueError("sonuc metin olmalı.")
+        if record["kapandi"] < previous_date:
+            raise ValueError("Kapanış, açılıştan veya son uzatmadan önce olamaz.")
+    return record
+
+
+def deadline(record):
+    extensions = record.get("uzatma", [])
+    return extensions[-1]["yeni_bitis"] if extensions else record["bitis"]
+
+
+def parse_deadline(value, today):
+    try:
+        if re.fullmatch(r"[0-9]+g", value):
+            return today + timedelta(days=int(value[:-1]))
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            return date.fromisoformat(value)
+    except (ValueError, OverflowError):
+        pass
+    raise UsageError("Bitişi YYYY-AA-GG veya 14g biçiminde yaz.")
+
+
+def toml_line(field, value):
+    if isinstance(value, str):
+        value = json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+    return f"{field} = {value}"
+
+
+def write_record(root, record, *, create=False):
+    relative_path = record_path(record["id"])
+    validate_record(relative_path, record)
+    path = root / relative_path
+    if path.is_symlink() or path.parent.is_symlink():
+        raise UsageError("Simgesel bağlantı üzerinden kayıt yazılamaz.")
+    path.parent.mkdir(exist_ok=True)
+    lines = [
+        toml_line(field, record[field])
+        for field in (*FIELDS, *CLOSURE)
+        if field in record
+    ]
+    for extension in record.get("uzatma", []):
+        lines.extend(("", "[[uzatma]]"))
+        lines.extend(toml_line(field, extension[field]) for field in EXTENSION)
+    content = "\n".join(lines) + "\n"
+    if create:
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(content)
+        return
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(content.encode("utf-8"))
+            stream.close()
+            temporary.chmod(path.stat().st_mode & 0o777)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
