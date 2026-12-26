@@ -146,7 +146,7 @@ class Repository:
                 Path(env["GIT_INDEX_FILE"]).write_bytes(index_path.read_bytes())
             else:
                 self.git("read-tree", "HEAD", env=env)
-            self.git("add", "-u", "--", ".", env=env)
+            self.git("add", "-u", env=env)
             untracked = self.git(
                 "ls-files", "-z", "--others", "--exclude-standard", env=env
             )
