@@ -1,5 +1,15 @@
 # Değişiklik günlüğü
 
+## 1.0.0
+
+- 1.x boyunca kayıt, işaret, komut, çıkış kodu ve JSON uyumluluğu. 0.1.0, 0.2.0 ve 0.3.0 ile üretilen kayıtlar için sözleşme testleri ve `simdilik --version`.
+- `ekle --yer`, SIGTERM veya SIGHUP ile kesilen yarım yazmayı geri alır. Çok satırlı Python dizgesinin `#` ile başlayan son satırı yorum sanılmaz.
+- `uzat` ve `kapat`, kayıttaki ve uzatmalardaki tanınmayan TOML alanlarını korur. Güvenli yazma mümkün değilse dosyayı değiştirmeden çıkış kodu 2 verir.
+- `gunluk` kayıt metnini tek satırda gösterir, terminal ve çift yönlü metin denetim karakterlerini ayıklar.
+- Ölçüm betiği dışarıdan gelen `GIT_*` değişkenlerini alt süreçlere aktarmaz.
+- Sözleşme testleri seçenek adlarını, kayıt yazımını, yok sayılan ve art arda gelen sinyalleri de kapsar.
+- Kısa kurulum kılavuzu, [tarama sınırları](docs/sinirlar.md) ve 5.000 dosyalık denetim ölçümü için ayrı betik.
+
 ## 0.3.0
 
 - `denetle --bicim github` ile PR satır bildirimleri ve `--bicim json` ile makine okunur sonuç. GitHub Action, denetimde GitHub biçimini varsayılan olarak kullanır.

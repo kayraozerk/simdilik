@@ -9,6 +9,9 @@ from pathlib import Path
 
 import pytest
 
+from simdilik.cli import main
+from simdilik.placement import file_state
+
 SOURCE = Path(__file__).resolve().parents[1] / "src"
 SKIP = "@pytest.mark.skip\ndef test_example():\n    pass\n"
 
@@ -1175,6 +1178,25 @@ def test_package_a_read_only_source(repo):
     assert not (repo / ".simdilik").exists()
 
 
+def test_v1_placement_ignores_access_time(repo, monkeypatch):
+    from simdilik import placement
+
+    source = repo / "sample.py"
+    source.write_text("import os  # noqa: F401\n")
+    scan = placement.scan
+
+    def scan_after_read(*args):
+        status = source.stat()
+        os.utime(source, ns=(status.st_atime_ns + 10**9, status.st_mtime_ns))
+        return scan(*args)
+
+    monkeypatch.setattr(placement, "scan", scan_after_read)
+    monkeypatch.chdir(repo)
+    args = ["ekle", "--ne", "Ek", "--neden", "Ek", "--bitis", "14g"]
+    assert main([*args, "--sahip", "Ekip", "--yer", "sample.py:1"]) == 0
+    assert source.read_text().startswith("# şimdilik(")
+
+
 @pytest.mark.parametrize("step", ["link", "replace"])
 def test_package_a_interrupt_before_source_replacement(repo, monkeypatch, step):
     from simdilik.cli import main
@@ -1301,3 +1323,334 @@ def test_package_a_symlink_loop_outside_root(repo):
         loop.unlink()
     assert "döngüsel" in result.stderr and "Traceback" not in result.stderr
     assert not (repo / ".simdilik").exists()
+
+
+@pytest.mark.parametrize("version", ["v0.1.0", "v0.2.0", "v0.3.0"])
+def test_v1_reads_archived_records(repo, version):
+    fixtures = Path(__file__).parent / "fixtures" / version
+    directory = repo / ".simdilik"
+    directory.mkdir()
+    opened = next((fixtures / "acik").glob("*.toml"))
+    closed = next((fixtures / "kapali").glob("*.toml"))
+    for record in (opened, closed):
+        (directory / record.name).write_bytes(record.read_bytes())
+    source = fixtures / "acik" / "ornek.py.txt"
+    marker = (
+        source.read_text(encoding="utf-8").splitlines()[0]
+        if source.exists()
+        else (f"# simdilik({opened.stem}): örnek")
+    )
+    (repo / "ornek.py").write_text(f"{marker}\n{SKIP}", encoding="utf-8")
+    commit(repo)
+
+    for args in ((), ("--taban", "HEAD")):
+        result = cli(repo, "denetle", "--bicim", "json", *args)
+        audit = json.loads(result.stdout)
+        assert result.stderr == ""
+        assert audit["ihlaller"] == audit["uyarilar"] == []
+        assert audit["sahipsiz"] == 0
+    result = cli(repo, "liste", "--json")
+    assert result.stderr == ""
+    [row] = json.loads(result.stdout)
+    assert row == {
+        "id": opened.stem,
+        "ne": "Testi geçici atla",
+        "neden": "Örnek gerekçe",
+        "sahip": "Bakım Ekibi",
+        "bitis": "2027-01-26",
+        "geciken_gun": max(
+            0,
+            (
+                datetime.now(UTC).date() - datetime.fromisoformat("2027-01-26").date()
+            ).days,
+        ),
+        "uzatma_sayisi": 1,
+        "yerler": [{"dosya": "ornek.py", "satir": 1}],
+        "bedel": "Ek denetim",
+    }
+    result = cli(repo, "rapor", "--json")
+    assert result.stderr == ""
+    assert json.loads(result.stdout) == {
+        "acik": 1,
+        "geciken": int(row["geciken_gun"] > 0),
+        "kapanan": 1,
+        "kapanma_suresi_ortanca_gun": 0,
+        "uzatilan": 2,
+        "uc_ve_uzeri_uzatilan": 0,
+    }
+
+
+def test_v1_json_schema_and_exit_codes(repo):
+    args = ("denetle", "--bicim", "json", "--taban", "HEAD")
+    result = cli(repo, *args)
+    empty = {
+        "surum_bicimi": 1,
+        "ihlaller": [],
+        "uyarilar": [],
+        "bilgiler": [],
+        "sahipsiz": 0,
+        "suresi_dolan": 0,
+    }
+    assert json.loads(result.stdout) == empty
+    assert result.stderr == ""
+
+    (repo / "new.py").write_text(SKIP)
+    (repo / "broken.py").write_text("x = (\n")
+    (repo / "simdilik.toml").write_text('haric = ["vendor/"]\n')
+    result = cli(repo, *args, code=1)
+    payload = json.loads(result.stdout)
+    assert payload.keys() == empty.keys()
+    assert payload["surum_bicimi"] == 1
+    assert type(payload["sahipsiz"]) is type(payload["suresi_dolan"]) is int
+    assert payload["sahipsiz"] == 1
+    assert result.stderr == ""
+    for category, location in (
+        ("ihlaller", ("new.py", 1)),
+        ("uyarilar", ("broken.py", 1)),
+        ("bilgiler", (None, None)),
+    ):
+        [row] = payload[category]
+        assert row.keys() == {"dosya", "satir", "mesaj", "cozum"}
+        assert (row["dosya"], row["satir"]) == location
+        assert isinstance(row["mesaj"], str) and row["mesaj"]
+        assert (
+            isinstance(row["cozum"], str)
+            if category == "ihlaller"
+            else row["cozum"] is None
+        )
+
+    result = cli(repo, "sahipsiz", "--json")
+    assert json.loads(result.stdout) == [
+        {
+            "dosya": "new.py",
+            "satir": 1,
+            "metin": "@pytest.mark.skip",
+            "yas_gun": None,
+            "turler": ["test"],
+        }
+    ]
+    result = cli(repo, "denetle", "--bicim", "json", "--taban", "olmayan-ref", code=2)
+    assert result.stdout == ""
+    assert result.stderr.startswith("Hata:")
+
+
+def test_v1_version_outside_repository(tmp_path):
+    result = cli(tmp_path, "--version")
+    assert result.stdout == "simdilik 1.0.0\n"
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("offset", [-1, 0])
+def test_v1_daily_single_line(repo, offset):
+    title = "Örnek\r\n::uyarı\t\x1b[31mRenk\x07\x9b0m\u2028Son"
+    cli(repo, "ekle", "--ne", title, "--neden", "Geçici", "--bitis", "0g")
+    if offset < 0:
+        record = next((repo / ".simdilik").glob("*.toml"))
+        today = datetime.now(UTC).date()
+        record.write_text(
+            record.read_text().replace(str(today), str(today + timedelta(days=offset)))
+        )
+    result = cli(repo, "gunluk", code=int(offset < 0))
+    [line] = result.stdout.splitlines()
+    assert line.startswith("Geciken" if offset < 0 else "Yaklaşan")
+    assert line.endswith("Örnek ::uyarı [31mRenk 0m Son")
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize("suffix", ["", "  # açıklama"])
+def test_v1_hash_at_end_of_python_string(repo, suffix):
+    path = repo / "sample.py"
+    prefix = f's = """a\n# b"""{suffix}\n'
+    path.write_text(prefix + SKIP)
+    cli(repo, *PLACE, "sample.py:3")
+    assert path.read_text().startswith(prefix + "# şimdilik(")
+    assert cli(repo, "denetle", "--taban", "HEAD").stdout == "Sahipsiz susturma: 0\n"
+
+
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+@pytest.mark.parametrize("step", ["link", "replace", "ignored", "second"])
+def test_v1_placement_signal(repo, signame, step):
+    import signal
+
+    if not hasattr(signal, signame):
+        pytest.skip(f"{signame} desteklenmiyor")
+    path = repo / "sample.py"
+    path.write_text(SKIP)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import signal
+import sys
+from simdilik.cli import main
+
+signame, step, *args = sys.argv[1:]
+first = getattr(signal, signame)
+signal.signal(first, signal.SIG_IGN if step == "ignored" else signal.SIG_DFL)
+if step == "second":
+    second = signal.SIGTERM if signame == "SIGHUP" else signal.SIGHUP
+    signal.signal(second, signal.SIG_DFL)
+    unlink = os.unlink
+    def interrupt_rollback(path, *args, **kwargs):
+        if str(path).endswith(".toml") and not kwargs:
+            os.kill(os.getpid(), second)
+        return unlink(path, *args, **kwargs)
+    os.unlink = interrupt_rollback
+
+operation_name = "replace" if step == "replace" else "link"
+operation = getattr(os, operation_name)
+def interrupt(*paths):
+    operation(*paths)
+    os.kill(os.getpid(), first)
+
+setattr(os, operation_name, interrupt)
+raise SystemExit(main(args))
+""",
+            signame,
+            step,
+            *PLACE,
+            "sample.py:1",
+        ],
+        cwd=repo,
+        env={**os.environ, "PYTHONPATH": str(SOURCE)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if step == "ignored":
+        assert result.returncode == 0 and result.stdout.startswith("şimdilik(")
+    else:
+        assert result.returncode == -getattr(signal, signame), result.stderr
+        assert result.stdout == ""
+    assert result.stderr == ""
+    expected_paths = {path, repo / ".git"}
+    if step in {"link", "second"}:
+        assert path.read_text() == SKIP
+    else:
+        expected_paths.add(repo / ".simdilik")
+        assert path.read_text().startswith("# şimdilik(")
+        assert len(list((repo / ".simdilik").iterdir())) == 1
+        cli(repo, "denetle", "--taban", "HEAD")
+    assert set(repo.iterdir()) == expected_paths
+
+
+def test_v1_measurement_isolates_git_environment(repo, tmp_path_factory, monkeypatch):
+    monkeypatch.syspath_prepend(str(SOURCE.parent))
+    from scripts import olc
+
+    head = git(repo, "rev-parse", "HEAD").stdout
+    index = (repo / ".git/index").read_bytes()
+    target = tmp_path_factory.mktemp("measurement")
+    monkeypatch.setattr(olc, "COUNT", 2)
+    with monkeypatch.context() as env:
+        env.setenv("GIT_DIR", str(repo / ".git"))
+        env.setenv("GIT_WORK_TREE", str(repo))
+        env.setenv("GIT_INDEX_FILE", str(repo / ".git/index"))
+        env.setenv("GIT_CONFIG_COUNT", "invalid")
+        olc.measure(SOURCE, target)
+    assert git(repo, "rev-parse", "HEAD").stdout == head
+    assert (repo / ".git/index").read_bytes() == index
+    assert len(git(target, "ls-files").stdout.splitlines()) == 2
+
+
+def test_v1_options_and_record_bytes(repo):
+    path = repo / "test.py"
+    path.write_text(SKIP)
+    cli(repo, *PLACE, "test.py:1", "--sahip", "Ekip", "--bedel", "Ek iş")
+    record = next((repo / ".simdilik").glob("*.toml"))
+    today = datetime.now(UTC).date()
+    expected = (
+        f'id = "{record.stem}"\nne = "Örnek"\nneden = "Geçici"\nsahip = "Ekip"\n'
+        f'acildi = {today}\nbitis = {today + timedelta(days=7)}\nbedel = "Ek iş"\n'
+    )
+    assert record.read_bytes() == expected.encode()
+    assert cli(repo, "gunluk", "--yaklasan", "1").stdout == ""
+    assert record.stem in cli(repo, "gunluk", "--yaklasan", "7").stdout
+    assert json.loads(cli(repo, "sahipsiz", "--tur", "test", "--json").stdout) == []
+    assert (
+        json.loads(cli(repo, "denetle", "--bicim", "json", "--taban", "HEAD").stdout)[
+            "ihlaller"
+        ]
+        == []
+    )
+
+    cli(
+        repo,
+        "uzat",
+        record.stem,
+        "--bitis",
+        "30g",
+        "--neden",
+        "Ek süre",
+        "--kim",
+        "Bakım",
+    )
+    extension = (
+        f"\n[[uzatma]]\ntarih = {today}\nyeni_bitis = {today + timedelta(days=30)}\n"
+        'kim = "Bakım"\nneden = "Ek süre"\n'
+    )
+    assert record.read_bytes() == (expected + extension).encode()
+    path.unlink()
+    cli(repo, "kapat", record.stem, "--kim", "Test", "--sonuc", "Bitti")
+    closure = f'kapandi = {today}\nkapatan = "Test"\nsonuc = "Bitti"\n'
+    assert record.read_bytes() == (expected + closure + extension).encode()
+
+
+def test_v1_preserves_unknown_fields(repo):
+    identifier, path = add(repo)
+    cli(repo, "uzat", identifier, "--neden", "Ek süre", "--bitis", "30g")
+    extra = r"""
+"yeni.alan" = ["a\nb\u007f", 12, -0.25, true, 12:30:45.123, 2020-01-01,
+               2020-01-01T12:30:00, 2020-01-01T12:30:00+03:00, -inf, [], {}]
+[bilgi]
+"özel\"ad" = { "" = [false, { x = "ş" }] }
+[[grup]]
+ad = "bir"
+[[grup]]
+ad = "iki"
+"""
+    text = path.read_text().replace("[[uzatma]]", extra + "[[uzatma]]")
+    text += extra.replace("[bilgi]", "[uzatma.bilgi]").replace(
+        "[[grup]]", "[[uzatma.grup]]"
+    )
+    path.write_text(text)
+    old = tomllib.loads(text)
+    (repo / "sample.py").unlink()
+    for args in (
+        ("uzat", identifier, "--neden", "Ek", "--bitis", "60g"),
+        ("kapat", identifier),
+    ):
+        cli(repo, *args)
+        new = tomllib.loads(path.read_text())
+        assert len(new["uzatma"]) == 2
+        assert new["uzatma"][0] == old["uzatma"][0]
+        assert all(new[key] == value for key, value in old.items() if key != "uzatma")
+
+
+@pytest.mark.parametrize("command", ["uzat", "kapat"])
+def test_v1_unsafe_update_preserves_file(repo, command):
+    identifier, path = add(repo)
+    (repo / "sample.py").unlink()
+    original = (
+        path.read_bytes()
+        + b'yeni = "'
+        + b"x" * (999_990 - path.stat().st_size - 10)
+        + b'"\n'
+    )
+    path.write_bytes(original)
+    before = file_state(path.stat())
+    args = ["--neden", "Ek", "--bitis", "30g"] if command == "uzat" else []
+    assert "1 MB" in cli(repo, command, identifier, *args, code=2).stderr
+    assert file_state(path.stat()) == before
+    assert path.read_bytes() == original
+
+
+def test_v1_daily_bidi_controls(repo):
+    controls = (
+        "\u061c\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+    )
+    title = f"İş{controls}lem 👩‍💻 c\u0327"
+    cli(repo, "ekle", "--ne", title, "--neden", "Geçici", "--bitis", "0g")
+    assert cli(repo, "gunluk").stdout.endswith("İşlem 👩‍💻 c\u0327\n")

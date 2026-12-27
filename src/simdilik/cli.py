@@ -7,6 +7,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import UTC, date, datetime
 
+from . import __version__
 from .audit import Diagnostic, audit, working_settings, working_snapshot
 from .placement import add_at_location
 from .records import deadline, new_id, parse_deadline, require_text, write_record
@@ -44,6 +45,12 @@ class Parser(argparse.ArgumentParser):
 
 def parser(audit_format):
     cli = Parser(prog="simdilik", description="Geçici kod susturmalarını takip et.")
+    cli.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+        help="sürümü göster ve çık",
+    )
     commands = cli.add_subparsers(dest="command", required=True, metavar="KOMUT")
     add = commands.add_parser("ekle", help="Kayıt aç.")
     add.add_argument("--ne", required=True)
@@ -201,6 +208,11 @@ def list_records(snapshot, today, as_json):
     return 0
 
 
+def one_line(text):
+    text = re.sub(r"[\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", text)
+    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", text).split())
+
+
 def daily(snapshot, today, upcoming):
     if not re.fullmatch(r"[0-9]+", upcoming):
         raise UsageError("--yaklasan için sıfır veya pozitif tam sayı yaz.")
@@ -208,14 +220,15 @@ def daily(snapshot, today, upcoming):
     expired = bool(snapshot.format_issues)
     for record in open_records(snapshot):
         remaining = (deadline(record) - today).days
+        title = one_line(record["ne"])
         if remaining < 0:
             expired = True
             print(
-                f"Geciken  {record['id']}  {deadline(record)}  {-remaining} gün  {record['ne']}"
+                f"Geciken  {record['id']}  {deadline(record)}  {-remaining} gün  {title}"
             )
         elif remaining <= days:
             print(
-                f"Yaklaşan  {record['id']}  {deadline(record)}  {remaining} gün  {record['ne']}"
+                f"Yaklaşan  {record['id']}  {deadline(record)}  {remaining} gün  {title}"
             )
     return int(expired)
 
@@ -339,13 +352,16 @@ def main(argv=None, *, audit_format="metin"):
         snapshot = working_snapshot(repo)
         if args.command == "denetle":
             return audit(repo, snapshot, args.taban, today, args.bicim)
+
+        def warn(message):
+            if args.command == "gunluk":
+                message = one_line(message)
+            print(f"Uyarı: {message}", file=sys.stderr)
+
         for warning in snapshot.warnings:
-            print(f"Uyarı: {warning.text()}", file=sys.stderr)
+            warn(warning.text())
         for issue in snapshot.format_issues:
-            print(
-                f"Uyarı: {issue.path}:{issue.line}  {issue.description}",
-                file=sys.stderr,
-            )
+            warn(f"{issue.path}:{issue.line}  {issue.description}")
         if args.command in {"uzat", "kapat"}:
             update_record(repo, snapshot, args, today)
             return 0
@@ -360,5 +376,6 @@ def main(argv=None, *, audit_format="metin"):
         if args.command == "denetle" and args.bicim == "github":
             Diagnostic(f"Hata: {error}").annotate("error")
         else:
-            print(f"Hata: {error}", file=sys.stderr)
+            message = one_line(str(error)) if args.command == "gunluk" else str(error)
+            print(f"Hata: {message}", file=sys.stderr)
         return 2

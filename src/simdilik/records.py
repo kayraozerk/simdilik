@@ -3,12 +3,13 @@ import os
 import re
 import secrets
 import stat
+import tomllib
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
-from .repository import RECORD_DIR, UsageError
+from .repository import MAX_SIZE, RECORD_DIR, UsageError
 
 ALPHABET = "23456789abcdefghjkmnpqrstuvwxyz"
 ID_PATTERN = f"[{ALPHABET}]{{4}}"
@@ -94,10 +95,44 @@ def parse_deadline(value, today):
     raise UsageError("Bitişi YYYY-AA-GG veya 14g biçiminde yaz.")
 
 
-def toml_line(field, value):
+def toml_value(value):
     if isinstance(value, str):
-        value = json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
-    return f"{field} = {value}"
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    if isinstance(value, (bool, int, float)):
+        return str(value).lower()
+    if isinstance(value, list):
+        return "[" + ", ".join(map(toml_value, value)) + "]"
+    if isinstance(value, dict):
+        items = (f"{toml_value(k)} = {toml_value(v)}" for k, v in value.items())
+        return "{" + ", ".join(items) + "}"
+    raise UsageError("Kayıt değeri TOML olarak yazılamıyor.")
+
+
+def table_lines(table, fields, *, skip=None):
+    for field in fields:
+        if field in table:
+            yield f"{field} = {toml_value(table[field])}"
+    for key, value in table.items():
+        if key not in fields and key != skip:
+            yield f"{toml_value(key)} = {toml_value(value)}"
+
+
+def record_bytes(record):
+    try:
+        lines = list(table_lines(record, FIELDS + CLOSURE, skip="uzatma"))
+        for extension in record.get("uzatma", []):
+            lines.extend(("", "[[uzatma]]"))
+            lines.extend(table_lines(extension, EXTENSION))
+        text = "\n".join(lines) + "\n"
+        content = text.encode("utf-8")
+        if len(content) > MAX_SIZE:
+            raise UsageError("Kayıt 1 MB sınırını aşıyor.")
+        tomllib.loads(text)
+        return content
+    except (ValueError, RecursionError, OverflowError) as error:
+        raise UsageError("Kayıt güvenle TOML olarak yazılamıyor.") from error
 
 
 def write_record(root, record, *, create=False, source_edit=None):
@@ -106,16 +141,8 @@ def write_record(root, record, *, create=False, source_edit=None):
     path = root / relative_path
     if path.is_symlink() or path.parent.is_symlink():
         raise UsageError("Simgesel bağlantı üzerinden kayıt yazılamaz.")
+    content = record_bytes(record)
     path.parent.mkdir(exist_ok=True)
-    lines = [
-        toml_line(field, record[field])
-        for field in (*FIELDS, *CLOSURE)
-        if field in record
-    ]
-    for extension in record.get("uzatma", []):
-        lines.extend(("", "[[uzatma]]"))
-        lines.extend(toml_line(field, extension[field]) for field in EXTENSION)
-    content = ("\n".join(lines) + "\n").encode("utf-8")
     if create:
         with TemporaryDirectory(dir=path.parent) as directory:
             temporary = Path(directory) / path.name

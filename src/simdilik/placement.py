@@ -3,10 +3,12 @@ import codecs
 import io
 import os
 import re
+import signal
 import stat
+import threading
 import tokenize
 import unicodedata
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -77,8 +79,6 @@ def source_edit(data, number, suffix, identifier):
     ending = endings[min(number - 1, len(endings) - 1)][0] if endings else b"\n"
     if number > 1:
         previous = body[endings[number - 3].end() if number > 2 else 0 : start]
-        if python and previous.lstrip().startswith(b"#"):
-            raise UsageError(MANUAL)
     elif body.startswith(b"#!") and (python or not body.startswith(b"#![")):
         raise UsageError(MANUAL)
 
@@ -104,7 +104,23 @@ def source_edit(data, number, suffix, identifier):
             before = ast.parse(data)
             after = ast.parse(updated)
             after_encoding = tokenize.detect_encoding(io.BytesIO(updated).readline)[0]
-        except (SyntaxError, UnicodeError, LookupError, RecursionError) as error:
+            if number > 1 and previous.lstrip().startswith(b"#"):
+                source = data.decode(encoding).replace("\r\n", "\n").replace("\r", "\n")
+                tokens = tokenize.generate_tokens(io.StringIO(source).readline)
+                if any(
+                    token.type == tokenize.COMMENT
+                    and token.start[0] == number - 1
+                    and not token.line[: token.start[1]].strip()
+                    for token in tokens
+                ):
+                    raise UsageError(MANUAL)
+        except (
+            SyntaxError,
+            UnicodeError,
+            LookupError,
+            RecursionError,
+            tokenize.TokenError,
+        ) as error:
             raise UsageError(MANUAL) from error
         if after_encoding != encoding or ast.dump(before) != ast.dump(after):
             raise UsageError(MANUAL)
@@ -128,6 +144,38 @@ def source_edit(data, number, suffix, identifier):
         if comments and not without_regions(line, comments).strip():
             raise UsageError(MANUAL)
     return updated
+
+
+@contextmanager
+def placement_signals():
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    handlers = {}
+    interrupted = None
+
+    def interrupt(signum, frame):
+        nonlocal interrupted
+        if interrupted is None:
+            interrupted = signum
+            raise KeyboardInterrupt
+
+    try:
+        for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            if signum is not None and signal.getsignal(signum) != signal.SIG_IGN:
+                handlers[signum] = signal.signal(signum, interrupt)
+        yield
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+        if interrupted is not None:
+            # Finish rollback and release the lock before restoring signal exit status.
+            signal.raise_signal(interrupted)
+
+
+def file_state(status):
+    # Reading a file may change its access time, so leave that out.
+    return status.st_ino, status.st_mode, status.st_size, status.st_mtime_ns
 
 
 def add_at_location(repo, settings, location, record):
@@ -157,20 +205,10 @@ def add_at_location(repo, settings, location, record):
     ):
         raise UsageError(MANUAL)
 
-    # Serialize edits to the same path, including edits started before replacement.
-    lock = path.with_name(
-        f".simdilik-{sha256(os.fsencode(path.name)).hexdigest()}.lock"
-    )
-    try:
-        lock.open("x").close()
-    except FileExistsError as error:
-        raise UsageError(
-            f"Kilit dosyası var: {lock}. Başka bir ekleme işlemi sürmüyorsa kilit dosyasını sil ve yeniden dene."
-        ) from error
-    try:
+    with placement_signals(), source_lock(path):
         if (
             source_location(repo, settings, location)[0] != path
-            or path.stat() != original_stat
+            or file_state(path.stat()) != file_state(original_stat)
             or repo.read(relative) != original
         ):
             raise UsageError("Kaynak dosya değişti. --yer ile yeniden dene.")
@@ -188,5 +226,21 @@ def add_at_location(repo, settings, location, record):
                 with suppress(OSError):
                     directory.rmdir()
             raise
+
+
+@contextmanager
+def source_lock(path):
+    # Serialize edits to the same path, including edits started before replacement.
+    lock = path.with_name(
+        f".simdilik-{sha256(os.fsencode(path.name)).hexdigest()}.lock"
+    )
+    try:
+        lock.open("x").close()
+    except FileExistsError as error:
+        raise UsageError(
+            f"Kilit dosyası var: {lock}. Başka bir ekleme işlemi sürmüyorsa kilit dosyasını sil ve yeniden dene."
+        ) from error
+    try:
+        yield
     finally:
         lock.unlink()
