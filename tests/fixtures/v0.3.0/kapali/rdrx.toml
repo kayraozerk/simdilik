@@ -1,0 +1,16 @@
+id = "rdrx"
+ne = "Uyarıyı geçici sustur"
+neden = "Örnek gerekçe"
+sahip = "Bakım Ekibi"
+acildi = 2026-12-27
+bitis = 2027-01-10
+bedel = "Ek denetim"
+kapandi = 2026-12-27
+kapatan = "Bakım Ekibi"
+sonuc = "Uyarı giderildi"
+
+[[uzatma]]
+tarih = 2026-12-27
+yeni_bitis = 2027-01-26
+kim = "Bakım Ekibi"
+neden = "Ek süre"

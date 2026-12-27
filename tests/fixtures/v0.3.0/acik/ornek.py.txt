@@ -1,0 +1,3 @@
+# şimdilik(xvuz):
+@pytest.mark.skip
+def test_ornek(): pass

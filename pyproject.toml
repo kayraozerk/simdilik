@@ -4,13 +4,14 @@ build-backend = "uv_build"
 
 [project]
 name = "simdilik"
-version = "0.3.0"
+version = "1.0.0"
 description = "Geçici kod susturmalarının bitiş tarihlerini izle."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = []
+classifiers = ["Development Status :: 5 - Production/Stable"]
 
 [project.scripts]
 simdilik = "simdilik.cli:main"

@@ -1,0 +1,13 @@
+id = "bb62"
+ne = "Testi geçici atla"
+neden = "Örnek gerekçe"
+sahip = "Bakım Ekibi"
+acildi = 2026-12-27
+bitis = 2027-01-10
+bedel = "Ek denetim"
+
+[[uzatma]]
+tarih = 2026-12-27
+yeni_bitis = 2027-01-26
+kim = "Bakım Ekibi"
+neden = "Ek süre"
