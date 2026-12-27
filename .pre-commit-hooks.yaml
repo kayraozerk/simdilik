@@ -1,0 +1,6 @@
+- id: simdilik
+  name: Şimdilik
+  entry: simdilik denetle --taban HEAD
+  language: python
+  pass_filenames: false
+  always_run: true

@@ -35,32 +35,32 @@ Süresi dolan TODO'ları yakalayan araçlar zaten var, örneğin ESLint için [`
 Python 3.11+ ve Git gerekir. Başka bağımlılığı yok.
 
 ```sh
-uv tool install git+https://github.com/kayraozerk/simdilik
+uv tool install git+https://github.com/kayraozerk/simdilik@v0.3.0
 ```
 
 ## Kullanım
 
 ```sh
-simdilik ekle --ne "ödeme testi kapalı" --neden "test sunucusu yanıt vermiyor" --bitis 14g
+simdilik ekle --ne "ödeme testi kapalı" --neden "test sunucusu yanıt vermiyor" --bitis 14g --yer tests/test_odeme.py:3
 simdilik denetle --taban main
 simdilik uzat k7f3 --bitis 2027-02-01 --neden "sunucu ocakta açılacak"
 simdilik kapat k7f3 --sonuc "sunucu açıldı, test çalışıyor"
 ```
 
-`ekle` sana koda yapıştıracağın satırı verir. Yorum olarak susturmanın yanına koy ya da hemen üstüne ayrı bir yorum satırı ekle. Kayıt `.simdilik/` klasöründe durur ve kodla birlikte commit edilir.
+`ekle --yer DOSYA:SATIR`, yalnız Python ve Rust dosyalarında işareti tarayıcının gördüğü işaretsiz susturmanın hemen üstüne ekler. JS/TS dosyalarında veya hemen üst satır yalnızca yorum içeriyorsa komut çıkış kodu 2 verir ve elle eklemeyi tarif eder. Rust’ta blok yorumunun kapanış satırı da bu kurala dahildir. `///` ve `//!` belge yorumları istisnadır. Yol, komutu çalıştırdığın dizine göre veya mutlak olabilir. Araç eklemeyi doğrulayamazsa kayıt açmadan hata verir. `--yer` kullanmadan da kayıt açıp ekrana yazılan işareti susturmanın yanına veya hemen üstüne elle ekleyebilirsin. Kayıt `.simdilik/` klasöründe durur ve kodla birlikte commit edilir.
 
 | Komut | Kullanım |
 | --- | --- |
-| `ekle` | `--ne`, `--neden`, `--bitis`, isteğe bağlı `--sahip` ve `--bedel` |
+| `ekle` | `--ne`, `--neden`, `--bitis`, isteğe bağlı `--sahip`, `--bedel`, `--yer DOSYA:SATIR` |
 | `liste [--json]` | Açık kayıtların geçerli bitişi, gecikmesi, uzatma sayısı ve işaretleri |
 | `uzat ID` | `--bitis`, `--neden`, isteğe bağlı `--kim`. Üçüncü ve sonraki uzatmalar görünür. |
 | `kapat ID` | İşareti kaldırdıktan sonra çalıştır. `--sonuc` ve `--kim` isteğe bağlı. |
-| `denetle [--taban REF]` | Taban yoksa kayıt ve işaret bütünlüğü. Taban varsa ortak ataya göre yeni ihlaller. |
+| `denetle [--taban REF] [--bicim metin\|github\|json]` | Taban yoksa kayıt ve işaret bütünlüğü. Taban varsa ortak ataya göre yeni ihlaller. |
 | `gunluk [--yaklasan 7]` | Geciken ve yaklaşan kayıtlar. Geciken kayıt varsa çıkış kodu 1. |
 | `sahipsiz [--tur TÜR] [--json]` | İşaretsiz susturmalar, son satır değişikliğinden bu yana geçen günle sıralı. Commit edilmemiş satırların yaşı bilinmiyor. |
 | `rapor [--json]` | Açık, geciken, kapanan ve uzatılan kayıtlar ile ortanca kapanma süresi |
 
-`denetle` için çıkış kodları 0 temiz, 1 ihlal, 2 kullanım hatasıdır. Bitişi geçen kayıtlar PR kapısında bilgi olarak görünür. `liste`, `sahipsiz` ve `rapor` için JSON çıktı standart çıktıya, tarama uyarıları standart hataya yazılır.
+`denetle` için çıkış kodları 0 temiz, 1 ihlal, 2 kullanım hatasıdır. Bitişi geçen kayıtlar PR kapısında bilgi olarak görünür. Varsayılan çıktı `metin`. `--bicim github` satır üstü GitHub bildirimleri üretir. `--bicim json` denetim sonucunu standart çıktıya tek bir nesne olarak yazar. `surum_bicimi` değeri 1, `ihlaller`, `uyarilar` ve `bilgiler` liste, `sahipsiz` ve `suresi_dolan` sayıdır. Tanılarda `dosya`, `satir`, `mesaj` ve `cozum` alanları bulunur. Konum veya çözüm yoksa ilgili alan `null` olur. Kullanım hataları JSON çıktısı üretmez. `liste`, `sahipsiz` ve `rapor` için JSON çıktı standart çıktıya, tarama uyarıları standart hataya yazılır.
 
 ## Var olan projeye ekleme
 
@@ -116,12 +116,30 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: kayraozerk/simdilik@v0.2.0
+      - uses: kayraozerk/simdilik@v0.3.0
         with:
           komut: denetle --taban origin/${{ github.base_ref }}
 ```
 
+Action, `denetle` için varsayılan olarak `--bicim github` kullanır. Başka bir çıktı için `komut` içinde `--bicim` ver. Bildirimlerdeki yollar Git deposunun köküne göredir.
+
 Günlük kontrol için `komut: gunluk` kullan. Örnek: [gunluk.yml](.github/workflows/gunluk.yml).
+
+## pre-commit
+
+`.pre-commit-config.yaml` dosyana ekle:
+
+```yaml
+repos:
+  - repo: https://github.com/kayraozerk/simdilik
+    rev: v0.3.0
+    hooks:
+      - id: simdilik
+```
+
+Hook, `simdilik denetle --taban HEAD` çalıştırır. Komutu elle çalıştırdığında çalışma ağacındaki sahnelenmemiş değişiklikleri de görürsün. Normal `git commit` sırasında pre-commit, izlenen dosyalardaki sahnelenmemiş değişiklikleri geçici olarak gizler. Hook sahnelenen içeriği ve izlenmeyen dosyaları görür. Yeni kaydı işaretle birlikte sahnele, aksi halde hook geçse bile kayıt commit dışında kalabilir.
+
+Henüz `HEAD` yoksa önce ilk commit’i oluşturman gerektiğini bildirir. İlk commit sırasında hook zaten etkinse o commit için `SKIP=simdilik git commit …` kullanabilirsin.
 
 ## Ajanlar için not
 

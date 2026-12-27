@@ -1,3 +1,4 @@
+import json
 import sys
 import tomllib
 from collections import Counter, defaultdict
@@ -10,6 +11,49 @@ from .settings import TYPES, Settings, parse_settings
 
 
 @dataclass(frozen=True)
+class Diagnostic:
+    description: str
+    path: str | None = None
+    line: int | None = None
+    remedy: str = ""
+
+    def text(self):
+        location = f"{self.path}:{self.line}  " if self.path is not None else ""
+        remedy = f"  {self.remedy}" if self.remedy else ""
+        return f"{location}{self.description}{remedy}"
+
+    def row(self):
+        return {
+            "dosya": self.path,
+            "satir": self.line,
+            "mesaj": self.description,
+            "cozum": self.remedy or None,
+        }
+
+    def annotate(self, level):
+        properties = {}
+        if self.path is not None:
+            properties.update(file=self.path, line=str(self.line))
+        properties["title"] = {"error": "İhlal", "warning": "Uyarı", "notice": "Bilgi"}[
+            level
+        ]
+        fields = ",".join(
+            f"{key}={github_escape(value, property_value=True)}"
+            for key, value in properties.items()
+        )
+        message = "  ".join(filter(None, (self.description, self.remedy)))
+        print(f"::{level} {fields}::{github_escape(message)}")
+
+
+def github_escape(value, *, property_value=False):
+    value = value.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    value = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    if property_value:
+        value = value.replace(":", "%3A").replace(",", "%2C")
+    return value
+
+
+@dataclass(frozen=True)
 class Issue:
     path: str
     line: int
@@ -17,8 +61,8 @@ class Issue:
     remedy: str
     identity: tuple
 
-    def show(self, prefix=""):
-        print(f"{prefix}{self.path}:{self.line}  {self.description}  {self.remedy}")
+    def diagnostic(self):
+        return Diagnostic(self.description, self.path, self.line, self.remedy)
 
 
 @dataclass
@@ -73,7 +117,7 @@ class Snapshot:
             self.suppressions.extend(source.suppressions)
             self.scopes_by_file[path] = source.scopes
             if source.warning:
-                self.warnings.append(source.warning)
+                self.warnings.append(Diagnostic(source.warning, path, 1))
 
     def integrity_issues(self):
         yield from self.format_issues
@@ -132,7 +176,7 @@ def working_snapshot(repo):
     return snapshot
 
 
-def base_snapshot(repo, base, settings=None):
+def base_snapshot(repo, base, settings=None, *, settings_warnings=None):
     snapshot = Snapshot(settings=settings if settings is not None else Settings())
     entries = {
         path: (oid, size)
@@ -148,7 +192,11 @@ def base_snapshot(repo, base, settings=None):
             try:
                 snapshot.stored_settings = parse_settings(data)
             except UsageError as error:
-                print(f"Uyarı: Tabandaki {error}", file=sys.stderr)
+                warning = Diagnostic(f"Tabandaki {error}")
+                if settings_warnings is None:
+                    print(f"Uyarı: {warning.text()}", file=sys.stderr)
+                else:
+                    settings_warnings.append(warning)
         else:
             snapshot.read(path, data)
     if SETTINGS_FILE not in entries:
@@ -271,23 +319,40 @@ def suppression_issue(item, description):
     )
 
 
-def audit(repo, current, ref, today):
+def audit(repo, current, ref, today, output_format):
+    warnings = list(current.warnings)
+    old_warnings = []
+    information = []
+    if output_format == "metin":
+        for warning in warnings:
+            print(f"Uyarı: {warning.text()}", file=sys.stderr)
     baseline = None
     old_issues = Counter()
     if ref is not None:
         base = repo.merge_base(ref)
-        baseline = base_snapshot(repo, base, current.settings)
+        baseline_warnings = []
+        baseline = base_snapshot(
+            repo, base, current.settings, settings_warnings=baseline_warnings
+        )
+        warnings.extend(baseline_warnings)
+        if output_format == "metin":
+            for warning in baseline_warnings:
+                print(f"Uyarı: {warning.text()}", file=sys.stderr)
         previous = baseline.stored_settings
         if previous is not None:
             for pattern in current.settings.excluded:
                 if pattern not in previous.excluded:
-                    print(
-                        f"Bilgi: {SETTINGS_FILE} taramayı daraltıyor, yeni haric değeri: {pattern}"
+                    information.append(
+                        Diagnostic(
+                            f"{SETTINGS_FILE} taramayı daraltıyor, yeni haric değeri: {pattern}"
+                        )
                     )
             for kind in TYPES:
                 if kind in previous.types - current.settings.types:
-                    print(
-                        f"Bilgi: {SETTINGS_FILE} taramayı daraltıyor, çıkarılan tür: {kind}"
+                    information.append(
+                        Diagnostic(
+                            f"{SETTINGS_FILE} taramayı daraltıyor, çıkarılan tür: {kind}"
+                        )
                     )
         renames = repo.renames(base)
         old_issues.update(
@@ -300,21 +365,52 @@ def audit(repo, current, ref, today):
         key = (issue.path, issue.identity)
         if old_issues[key]:
             old_issues[key] -= 1
-            issue.show("Uyarı: ")
+            old_warnings.append(issue.diagnostic())
         else:
             violations.append(issue)
     if baseline is not None:
         violations.extend(history_issues(current, baseline))
         violations.extend(suppression_issues(current, baseline, renames))
 
-    for issue in sorted(violations, key=lambda item: (item.path, item.line)):
-        issue.show()
+    errors = [
+        issue.diagnostic()
+        for issue in sorted(violations, key=lambda item: (item.path, item.line))
+    ]
     unowned = len(current.unowned())
     expired = sum(
         "kapandi" not in record and deadline(record) < today
         for record in current.records.values()
     )
-    print(f"Sahipsiz susturma: {unowned}")
-    if expired:
-        print(f"Süresi dolmuş açık kayıt: {expired}")
+    if output_format == "metin":
+        for info in information:
+            print(f"Bilgi: {info.text()}")
+        for warning in old_warnings:
+            print(f"Uyarı: {warning.text()}")
+        for error in errors:
+            print(error.text())
+        print(f"Sahipsiz susturma: {unowned}")
+        if expired:
+            print(f"Süresi dolmuş açık kayıt: {expired}")
+    elif output_format == "github":
+        for error in errors:
+            error.annotate("error")
+        for warning in [*warnings, *old_warnings]:
+            warning.annotate("warning")
+        for info in [*information, Diagnostic(f"Sahipsiz susturma: {unowned}")]:
+            info.annotate("notice")
+        if expired:
+            Diagnostic(f"Süresi dolmuş açık kayıt: {expired}").annotate("notice")
+    else:
+        print(
+            json.dumps(
+                {
+                    "surum_bicimi": 1,
+                    "ihlaller": [item.row() for item in errors],
+                    "uyarilar": [item.row() for item in [*warnings, *old_warnings]],
+                    "bilgiler": [item.row() for item in information],
+                    "sahipsiz": unowned,
+                    "suresi_dolan": expired,
+                }
+            )
+        )
     return int(bool(violations))
