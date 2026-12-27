@@ -91,9 +91,9 @@ class Span:
     details: set[int] = field(default_factory=set)
 
 
-def add_span(spans, start, end, types, details=(), *, separate=False):
+def add_span(spans, start, end, types, details=()):
     if types:
-        span = spans.setdefault((start, separate), Span(start))
+        span = spans.setdefault(start, Span(start))
         span.end = max(span.end, end)
         span.types.update(types)
         span.details.update(details)
@@ -167,25 +167,7 @@ def python_scan(data):
             )
         ]
         if matched:
-            # An owner inside pytest.param covers only the parameter.
-            separate = (
-                isinstance(node, ast.Call)
-                and resolved_name(node.func) == "pytest.param"
-                and (node.lineno, False) in spans
-                and any(
-                    MARKER.search(comment) or has_permanent_reason(comment)
-                    for line in range(node.lineno + 1, node.end_lineno + 1)
-                    for _, _, comment in comments.get(line, ())
-                )
-            )
-            add_span(
-                spans,
-                node.lineno,
-                node.end_lineno,
-                {"test"},
-                matched,
-                separate=separate,
-            )
+            add_span(spans, node.lineno, node.end_lineno, {"test"}, matched)
         return bool(matched)
 
     comments = defaultdict(list)
@@ -456,7 +438,7 @@ def scan(path, data):
         for identifier in identifiers
     ]
     suppressions = []
-    for (number, _), span in sorted(spans.items()):
+    for number, span in sorted(spans.items()):
         covered = list(range(number, span.end + 1))
         previous = comments.get(number - 1, ())
         if previous and not without_regions(lines[number - 2], previous).strip():

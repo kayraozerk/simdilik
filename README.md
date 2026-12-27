@@ -97,7 +97,7 @@ turler = ["test", "tip"]
 
 Tarama, Git’in izlediği ve yok saymadığı izlenmeyen kaynak dosyalarını kapsar. `.simdilik/` altındaki kaynaklar, ikili dosyalar ve 1 MB üstü kaynaklar kapsam dışıdır.
 
-Python’da yorumlar, dekoratörler ve pytest ifadeleri sözdizimiyle taranır. Geçersiz Python dosyalarında uyarı verilir ve satır taraması yapılır. `pytest.skip()` ve `pytest.importorskip()` çağrıları kapsam dışıdır. Bu çağrılar çoğunlukla eksik paket veya dosya gibi ortam koşullarını ifade eder.
+Python’da yorumlar, dekoratörler ve pytest ifadeleri sözdizimiyle taranır. Çok satırlı bir ifadenin içindeki işaret veya kalıcı gerekçe ifadenin ilk satırındaki diğer susturmaları da kapsar. Geçersiz Python dosyalarında uyarı verilir ve satır taraması yapılır. `pytest.skip()` ve `pytest.importorskip()` çağrıları kapsam dışıdır. Bu çağrılar çoğunlukla eksik paket veya dosya gibi ortam koşullarını ifade eder.
 
 Koşullu ifadelerle veya liste birleştirmeyle oluşturulan `marks` değerleri, `xtest.each`, `xit.each`, `test.skip.concurrent` ve iç içe ya da çok satırlı Rust `cfg_attr` ifadeleri tarama kapsamı dışındadır.
 

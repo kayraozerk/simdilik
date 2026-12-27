@@ -873,6 +873,8 @@ def test_root_relative_exclusion_keeps_record_files(repo):
             "paketler/a/b/uretilen/x.py",
         ),
         ("src/*/", "src/a/sub/x.py", "src/x.py"),
+        ("src/**/", "src/a/sub/x.py", "src/x.py"),
+        ("vendor**/", "vendor_x/sub/x.py", "vendor_x.py"),
         ("**/vendor/", "vendor/x.py", "vendor_extra/x.py"),
         ("**/vendor/", "a/b/vendor/sub/x.py", "a/b/vendor.py"),
     ],
@@ -906,24 +908,33 @@ def test_control_characters_in_working_and_base_exclusions(repo, character):
     assert result.stdout == "Sahipsiz susturma: 0\n"
 
 
-@pytest.mark.parametrize("permanent", [True, False])
-def test_parameter_owner_does_not_cover_opening_line_directive(repo, permanent):
+@pytest.mark.parametrize("case", ["marker", "permanent", "second_param"])
+def test_removed_parameter_owner_with_shared_opening_line(repo, case):
     path = repo / "sample.py"
-    if permanent:
+    opening = "x = pytest.param(  # noqa"
+    closing = ")"
+    if case == "second_param":
+        opening = "x = [pytest.param(0, marks=pytest.mark.skip), pytest.param("
+        closing = ")]"
+    if case == "permanent":
         owner = "# kalıcı: donanım yok"
+        expected = "Yeni sahipsiz susturma."
     else:
-        add(repo)
+        identifier, _ = add(repo)
         owner = path.read_text().splitlines()[0]
-    path.write_text(
-        f"x = pytest.param(  # noqa\n    1,\n    {owner}\n    marks=pytest.mark.skip)\n"
-    )
-    rows = json.loads(cli(repo, "sahipsiz", "--json").stdout)
-    assert [(row["satir"], row["turler"]) for row in rows] == [(1, ["lint"])]
-    assert json.loads(cli(repo, "sahipsiz", "--tur", "test", "--json").stdout) == []
-    result = cli(repo, "denetle", "--taban", "HEAD", code=1)
-    assert "sample.py:1  Yeni sahipsiz susturma" in result.stdout
+        expected = f"Susturmanın işareti kaldırılmış ({identifier})."
+
+    start = f"import pytest\n{opening}\n    1,\n"
+    end = f"    marks=pytest.mark.skip{closing}\n"
+    path.write_text(start + f"    {owner}\n" + end)
     commit(repo)
-    cli(repo, "denetle", "--taban", "HEAD")
+    assert json.loads(cli(repo, "sahipsiz", "--json").stdout) == []
+
+    path.write_text(start + end)
+    if case != "permanent":
+        cli(repo, "kapat", identifier)
+    output = cli(repo, "denetle", "--taban", "HEAD", code=1).stdout
+    assert f"sample.py:2  {expected}" in output
 
 
 def test_multiline_decorator_owner_still_covers_opening_line(repo):

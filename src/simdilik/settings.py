@@ -19,9 +19,12 @@ def path_pattern(value):
     ):
         raise ValueError(f"haric değeri depo köküne göre bir yol olmalı: {value!r}")
     value = re.sub(r"^(?:\./)+", "", value)
-    if not value or value.endswith("/"):
-        value += "**"
-    return re.findall(r"\*\*/|\*\*|\*|[^*]+", value)
+    if not value:
+        return ["**"]
+    parts = re.findall(r"\*\*/|\*\*|\*|[^*]+", value.removesuffix("/"))
+    if value.endswith("/"):
+        parts.extend(["/", "**"])
+    return parts
 
 
 def matches(parts, path):
