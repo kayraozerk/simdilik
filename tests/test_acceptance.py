@@ -584,3 +584,392 @@ def test_removed_eslint_description_reports_id(repo, directive, separator, closi
 def test_jsx_closing_tag_does_not_hide_comment(repo):
     (repo / "a.jsx").write_text("const a = <div>a</div> /* eslint-disable-line */\n")
     assert "a.jsx:1" in cli(repo, "denetle", "--taban", "HEAD", code=1).stdout
+
+
+def test_suppression_types_and_repeatable_filter(repo):
+    (repo / "sample.py").write_text(
+        "value = 1  # noqa  # type: ignore  # nosec B101  # pragma: no cover\n" + SKIP
+    )
+    rows = json.loads(cli(repo, "sahipsiz", "--json").stdout)
+    assert set(rows[0]) == {"dosya", "satir", "metin", "yas_gun", "turler"}
+    assert rows[0]["turler"] == ["lint", "tip", "kapsam", "guvenlik"]
+    assert rows[1]["turler"] == ["test"]
+    assert json.loads(cli(repo, "sahipsiz", "--json", "--tur", "test").stdout) == [
+        rows[1]
+    ]
+    result = cli(repo, "sahipsiz", "--tur", "tip", "--tur", "test", "--tur", "tip")
+    assert result.stdout.count("sample.py:1") == 1
+    assert "[lint, tip, kapsam, guvenlik]" in result.stdout
+    assert (
+        "Türlere göre: test: 1, lint: 1, tip: 1, kapsam: 1, guvenlik: 1"
+        in result.stdout
+    )
+    assert "geçersiz seçim" in cli(repo, "sahipsiz", "--tur", "başka", code=2).stderr
+
+
+def test_excluded_paths_and_default_node_modules(repo):
+    (repo / "simdilik.toml").write_text(
+        'haric = ["vendor/", "src/uretilen/*.py", "build/**/*.py"]'
+    )
+    excluded = [
+        "node_modules/outer.py",
+        "src/node_modules/inner.py",
+        "vendor/pkg/inner.py",
+        "src/uretilen/file.py",
+        "build/direct.py",
+        "build/dist/nested.py",
+    ]
+    included = [
+        "vendor_extra/file.py",
+        "src/uretilen/nested/file.py",
+        "src/node_modules.py",
+    ]
+    for name in excluded + included:
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(SKIP)
+    (repo / excluded[0]).write_text("# simdilik(k7f3): örnek\n" + SKIP)
+    commit(repo)
+    rows = json.loads(cli(repo, "sahipsiz", "--json").stdout)
+    assert {row["dosya"] for row in rows} == set(included)
+    result = cli(repo, "denetle")
+    assert "Kayıtsız işaret" not in result.stdout
+    assert "Sahipsiz susturma: 3" in result.stdout
+
+
+def test_type_choices_do_not_hide_markers(repo):
+    identifier, _ = add(repo)
+    (repo / "plain.py").write_text("a = 1  # noqa  # type: ignore\nb = 2  # noqa\n")
+    (repo / "simdilik.toml").write_text('turler = ["tip"]')
+    result = cli(repo, "denetle", "--taban", "HEAD", code=1)
+    assert "işareti yok" not in result.stdout
+    assert "Sahipsiz susturma: 1" in result.stdout
+    assert "plain.py:1  Yeni sahipsiz susturma" in result.stdout
+    assert json.loads(cli(repo, "sahipsiz", "--tur", "lint", "--json").stdout) == []
+    rows = json.loads(cli(repo, "liste", "--json").stdout)
+    assert rows[0]["id"] == identifier
+    assert rows[0]["yerler"] == [{"dosya": "sample.py", "satir": 1}]
+
+
+def test_excluding_open_record_marker_reports_missing(repo):
+    identifier, _ = add(repo)
+    (repo / "simdilik.toml").write_text('haric = ["sample.py"]\nturler = []')
+    assert f"işareti yok ({identifier})" in cli(repo, "denetle", code=1).stdout
+    assert (
+        f"işareti yok ({identifier})"
+        in cli(repo, "denetle", "--taban", "HEAD", code=1).stdout
+    )
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ('haric = [""]', "haric"),
+        ('haric = ["/tmp/a"]', "depo köküne"),
+        ('haric = ["C:/vendor"]', "depo köküne"),
+        ('haric = ["src/../vendor/"]', "depo köküne"),
+        ("haric = [1]", "haric"),
+        ('haric = "vendor/"', "haric"),
+        ('turler = "test"', "turler"),
+        ("turler = [1]", "turler"),
+        ('turler = ["başka"]', "Bilinmeyen tür"),
+        ("diger = []", "Bilinmeyen ayar"),
+        ("haric = [", "TOML sözdizimi"),
+    ],
+)
+def test_invalid_working_settings(repo, content, message):
+    (repo / "simdilik.toml").write_text(content)
+    result = cli(repo, "sahipsiz", "--json", code=2)
+    assert "simdilik.toml" in result.stderr
+    assert message in result.stderr
+    assert result.stdout == ""
+
+
+def test_narrowing_first_config_prints_each_change_without_failing(repo):
+    (repo / "sample.py").write_text(SKIP)
+    commit(repo)
+    (repo / "simdilik.toml").write_text(
+        'haric = ["sample.py", "vendor/"]\nturler = ["test"]'
+    )
+    output = cli(repo, "denetle", "--taban", "HEAD").stdout
+    assert "Sahipsiz susturma: 0" in output
+    assert output.count("Bilgi: ") == 6
+    for entry in ("sample.py", "vendor/", "lint", "tip", "kapsam", "guvenlik"):
+        assert f": {entry}\n" in output
+
+
+def test_expansion_uses_working_settings_for_baseline(repo):
+    settings = repo / "simdilik.toml"
+    settings.write_text('haric = ["sample.py"]\nturler = ["tip"]')
+    (repo / "sample.py").write_text(SKIP)
+    (repo / "other.py").write_text(SKIP)
+    commit(repo)
+    settings.unlink()
+    output = cli(repo, "denetle", "--taban", "HEAD").stdout
+    assert "Sahipsiz susturma: 2" in output
+    assert "Bilgi: " not in output
+
+
+def test_existing_settings_only_report_new_narrowing(repo):
+    settings = repo / "simdilik.toml"
+    settings.write_text('haric = ["vendor/"]\nturler = ["test", "tip"]')
+    commit(repo)
+    settings.write_text('haric = ["vendor/", "examples/"]\nturler = ["test", "lint"]')
+    output = cli(repo, "denetle", "--taban", "HEAD").stdout
+    assert output.count("Bilgi: ") == 2
+    assert "yeni haric değeri: examples/" in output
+    assert "çıkarılan tür: tip" in output
+
+
+def test_invalid_baseline_settings_warn(repo):
+    settings = repo / "simdilik.toml"
+    settings.write_text('haric = "vendor/"')
+    (repo / "sample.py").write_text(SKIP)
+    commit(repo)
+    settings.write_text('turler = ["test"]')
+    result = cli(repo, "denetle", "--taban", "HEAD")
+    assert "Uyarı: Tabandaki simdilik.toml" in result.stderr
+    assert "Sahipsiz susturma: 1" in result.stdout
+
+
+@pytest.mark.parametrize("excluded", ["vendor", "nested/node_modules"])
+def test_moving_from_excluded_directory_is_new(repo, excluded):
+    path = repo / excluded / "sample.py"
+    path.parent.mkdir(parents=True)
+    path.write_text(SKIP)
+    (repo / "simdilik.toml").write_text('haric = ["vendor/"]')
+    commit(repo)
+    git(repo, "mv", str(path), "sample.py")
+    output = cli(repo, "denetle", "--taban", "HEAD", code=1).stdout
+    assert "sample.py:1  Yeni sahipsiz susturma" in output
+
+
+@pytest.mark.parametrize(
+    ("extension", "source", "kind"),
+    [
+        ("py", "# flake8: noqa\n", "lint"),
+        ("py", "case = pytest.param(1, marks=pytest.mark.skip)\n", "test"),
+        ("py", "case = pytest.param(1, marks=[pytest.mark.xfail])\n", "test"),
+        (
+            "py",
+            "from pytest import param as p\ncase = p(1, marks=(pytest.mark.skipif(True),))\n",
+            "test",
+        ),
+        ("js", "it.concurrent.skip('a', f);\n", "test"),
+        ("js", "test.concurrent.skip('a', f);\n", "test"),
+        ("js", "describe.concurrent.skip('a', f);\n", "test"),
+        ("js", "test.skip.each([1])('a', f);\n", "test"),
+        ("js", "xtest('a', f);\n", "test"),
+        ("ts", "// @ts-nocheck\n", "tip"),
+        ("rs", "#[cfg_attr(any(unix, windows), ignore)]\n", "test"),
+        ("rs", '#[cfg_attr(feature = "a,b)", ignore = "reason")]\n', "test"),
+        ("rs", '#[ignore = "reason"]\n', "test"),
+    ],
+)
+def test_new_forms_and_baseline_compatibility(repo, extension, source, kind):
+    path = repo / f"sample.{extension}"
+    path.write_text(source)
+    cli(repo, "denetle", "--taban", "HEAD", code=1)
+    rows = json.loads(cli(repo, "sahipsiz", "--json").stdout)
+    assert len(rows) == 1
+    assert rows[0]["turler"] == [kind]
+    commit(repo)
+    result = cli(repo, "denetle", "--taban", "HEAD")
+    assert "Sahipsiz susturma: 1" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("extension", "source"),
+    [
+        (
+            "py",
+            'text = """\n# flake8: noqa\npytest.param(1, marks=pytest.mark.skip)\n"""\n'
+            "# pytest.param(1, marks=pytest.mark.skip)\n"
+            "pytest.param(1, marks=[pytest.mark.other])\n"
+            'pytest.skip("eksik dosya")\npytest.importorskip("paket")\n',
+        ),
+        (
+            "ts",
+            'const text = `// @ts-nocheck\nxtest("x", f);\n`;\n'
+            '// test.concurrent.skip("x", f);\n// xtest("x", f);\n',
+        ),
+        (
+            "rs",
+            'const TEXT: &str = "\n#[cfg_attr(unix, ignore)]\n";\n'
+            "/* /* nested */ #[cfg_attr(unix, ignore)] */\n"
+            '#[cfg_attr(ignore, doc = "ignore")]\n',
+        ),
+    ],
+)
+def test_examples_and_unrelated_constructs_are_ignored(repo, extension, source):
+    (repo / f"sample.{extension}").write_text(source)
+    assert json.loads(cli(repo, "sahipsiz", "--json").stdout) == []
+
+
+def test_multiline_python_display_and_marker_comparison(repo):
+    path = repo / "sample.py"
+    source = (
+        "pytestmark = [\n    pytest.mark.other,\n    pytest.mark.skipif(True),\n]\n"
+        "case = pytest.param(\n    1,\n    marks=[pytest.mark.xfail],\n)\n"
+        "@pytest.mark.skip(\n    reason='example',\n)\ndef test_a(): pass\n"
+    )
+    path.write_text(source)
+    rows = json.loads(cli(repo, "sahipsiz", "--json").stdout)
+    assert [row["satir"] for row in rows] == [1, 5, 9]
+    assert "pytestmark = [ … pytest.mark.skipif(True)" in rows[0]["metin"]
+    assert "pytest.param( … marks=[pytest.mark.xfail]" in rows[1]["metin"]
+    assert "@pytest.mark.skip(" in rows[2]["metin"]
+    assert rows[0]["metin"] in cli(repo, "sahipsiz").stdout
+
+    identifier, _ = add(repo)
+    marker = path.read_text().splitlines()[0]
+    path.write_text(
+        source.replace(
+            "marks=[pytest.mark.xfail],", f"marks=[pytest.mark.xfail], {marker}"
+        )
+    )
+    commit(repo)
+    path.write_text(source)
+    cli(repo, "kapat", identifier)
+    output = cli(repo, "denetle", "--taban", "HEAD", code=1).stdout
+    assert f"sample.py:5  Susturmanın işareti kaldırılmış ({identifier})" in output
+    assert "Yeni sahipsiz susturma" not in output
+
+
+def test_moving_open_record_marker_into_excluded_directory_is_missing(repo):
+    identifier, _ = add(repo)
+    (repo / "simdilik.toml").write_text('haric = ["vendor/"]')
+    commit(repo)
+    (repo / "vendor").mkdir()
+    git(repo, "mv", "sample.py", "vendor/sample.py")
+    result = cli(repo, "denetle", "--taban", "HEAD", code=1)
+    assert f"işareti yok ({identifier})" in result.stdout
+
+
+def test_combined_types_on_javascript_and_rust_lines(repo):
+    (repo / "sample.ts").write_text("test.concurrent.skip('a', f); // @ts-ignore\n")
+    (repo / "sample.rs").write_text("#[cfg_attr(unix, ignore, allow(unused))]\n")
+    rows = json.loads(cli(repo, "sahipsiz", "--json").stdout)
+    assert [(row["dosya"], row["turler"]) for row in rows] == [
+        ("sample.rs", ["test", "lint"]),
+        ("sample.ts", ["test", "tip"]),
+    ]
+
+
+def test_root_relative_exclusion_keeps_record_files(repo):
+    identifier, _ = add(repo)
+    (repo / "simdilik.toml").write_text('haric = ["./"]')
+    rows = json.loads(cli(repo, "liste", "--json").stdout)
+    assert rows[0]["id"] == identifier
+    assert rows[0]["yerler"] == []
+
+
+@pytest.mark.parametrize(
+    ("pattern", "excluded", "included"),
+    [
+        (
+            "paketler/*/uretilen/",
+            "paketler/a/uretilen/sub/x.py",
+            "paketler/a/b/uretilen/x.py",
+        ),
+        ("src/*/", "src/a/sub/x.py", "src/x.py"),
+        ("src/**/", "src/a/sub/x.py", "src/x.py"),
+        ("vendor**/", "vendor_x/sub/x.py", "vendor_x.py"),
+        ("**/vendor/", "vendor/x.py", "vendor_extra/x.py"),
+        ("**/vendor/", "a/b/vendor/sub/x.py", "a/b/vendor.py"),
+    ],
+)
+def test_wildcard_directory_exclusions(repo, pattern, excluded, included):
+    for name in (excluded, included):
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(SKIP)
+    commit(repo)
+    (repo / "simdilik.toml").write_text(f'haric = ["{pattern}"]')
+    rows = json.loads(cli(repo, "sahipsiz", "--json").stdout)
+    assert [row["dosya"] for row in rows] == [included]
+    assert "Sahipsiz susturma: 1" in cli(repo, "denetle", "--taban", "HEAD").stdout
+
+
+@pytest.mark.parametrize("character", ["\n", "\x1b", "\x7f", "\x85", "\t", "\0"])
+def test_control_characters_in_working_and_base_exclusions(repo, character):
+    settings = repo / "simdilik.toml"
+    settings.write_text("haric = " + json.dumps([f"x{character}fake"]))
+    result = cli(repo, "denetle", "--taban", "HEAD", code=2)
+    assert "haric" in result.stderr and "denetim karakteri" in result.stderr
+    assert character not in result.stderr.removesuffix("\n")
+    assert result.stdout == ""
+    commit(repo)
+    settings.unlink()
+    result = cli(repo, "denetle", "--taban", "HEAD")
+    assert "Uyarı: Tabandaki" in result.stderr
+    assert "denetim karakteri" in result.stderr
+    assert character not in result.stderr.removesuffix("\n")
+    assert result.stdout == "Sahipsiz susturma: 0\n"
+
+
+@pytest.mark.parametrize("case", ["marker", "permanent", "second_param"])
+def test_removed_parameter_owner_with_shared_opening_line(repo, case):
+    path = repo / "sample.py"
+    opening = "x = pytest.param(  # noqa"
+    closing = ")"
+    if case == "second_param":
+        opening = "x = [pytest.param(0, marks=pytest.mark.skip), pytest.param("
+        closing = ")]"
+    if case == "permanent":
+        owner = "# kalıcı: donanım yok"
+        expected = "Yeni sahipsiz susturma."
+    else:
+        identifier, _ = add(repo)
+        owner = path.read_text().splitlines()[0]
+        expected = f"Susturmanın işareti kaldırılmış ({identifier})."
+
+    start = f"import pytest\n{opening}\n    1,\n"
+    end = f"    marks=pytest.mark.skip{closing}\n"
+    path.write_text(start + f"    {owner}\n" + end)
+    commit(repo)
+    assert json.loads(cli(repo, "sahipsiz", "--json").stdout) == []
+
+    path.write_text(start + end)
+    if case != "permanent":
+        cli(repo, "kapat", identifier)
+    output = cli(repo, "denetle", "--taban", "HEAD", code=1).stdout
+    assert f"sample.py:2  {expected}" in output
+
+
+def test_multiline_decorator_owner_still_covers_opening_line(repo):
+    (repo / "sample.py").write_text(
+        "@pytest.mark.skip(  # noqa\n    reason='x'  # kalıcı: donanım yok\n)\ndef test_a(): pass\n"
+    )
+    assert json.loads(cli(repo, "sahipsiz", "--json").stdout) == []
+
+
+def test_many_recursive_wildcards_finish_on_near_miss(repo):
+    pattern = "**a" * 30 + "b.py"
+    (repo / "simdilik.toml").write_text(f'haric = ["{pattern}"]')
+    prefix = "a" * 200
+    for ending in ("b.py", "c.py"):
+        (repo / (prefix + ending)).write_text(SKIP)
+    result = subprocess.run(
+        [sys.executable, "-m", "simdilik", "sahipsiz", "--json"],
+        cwd=repo,
+        env={**os.environ, "PYTHONPATH": str(SOURCE)},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=5,
+    )
+    assert [row["dosya"] for row in json.loads(result.stdout)] == [prefix + "c.py"]
+
+
+def test_type_filter_warns_only_for_types_outside_config(repo):
+    (repo / "simdilik.toml").write_text('turler = ["test"]')
+    (repo / "sample.py").write_text(SKIP)
+    result = cli(repo, "sahipsiz", "--tur", "lint", "--json")
+    assert json.loads(result.stdout) == []
+    assert "--tur lint" in result.stderr and "simdilik.toml" in result.stderr
+    assert "turler" in result.stderr
+    mixed = cli(repo, "sahipsiz", "--tur", "lint", "--tur", "test", "--json")
+    assert "--tur lint" in mixed.stderr
+    assert json.loads(mixed.stdout)[0]["turler"] == ["test"]
+    assert cli(repo, "sahipsiz", "--tur", "test").stderr == ""

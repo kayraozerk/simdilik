@@ -57,14 +57,51 @@ simdilik kapat k7f3 --sonuc "sunucu açıldı, test çalışıyor"
 | `kapat ID` | İşareti kaldırdıktan sonra çalıştır. `--sonuc` ve `--kim` isteğe bağlı. |
 | `denetle [--taban REF]` | Taban yoksa kayıt ve işaret bütünlüğü. Taban varsa ortak ataya göre yeni ihlaller. |
 | `gunluk [--yaklasan 7]` | Geciken ve yaklaşan kayıtlar. Geciken kayıt varsa çıkış kodu 1. |
-| `sahipsiz [--json]` | İşaretsiz susturmalar, son satır değişikliğinden bu yana geçen günle sıralı. Commit edilmemiş satırların yaşı bilinmiyor. |
+| `sahipsiz [--tur TÜR] [--json]` | İşaretsiz susturmalar, son satır değişikliğinden bu yana geçen günle sıralı. Commit edilmemiş satırların yaşı bilinmiyor. |
 | `rapor [--json]` | Açık, geciken, kapanan ve uzatılan kayıtlar ile ortanca kapanma süresi |
 
 `denetle` için çıkış kodları 0 temiz, 1 ihlal, 2 kullanım hatasıdır. Bitişi geçen kayıtlar PR kapısında bilgi olarak görünür. `liste`, `sahipsiz` ve `rapor` için JSON çıktı standart çıktıya, tarama uyarıları standart hataya yazılır.
 
-Python’da yorumlar ve dekoratörler sözdizimiyle taranır. Geçersiz Python dosyalarında uyarı verilir ve satır taraması yapılır. JS/TS ve Rust taraması satır tabanlıdır. Çok satırlı ifadeler, dizgiler, iç içe yorumlar ve farklı isimlerle çağrılan araçlar hatalı veya eksik eşleşebilir. Tarama, Git’in izlediği ve yok saymadığı izlenmeyen kaynak dosyalarını kapsar. `.simdilik/` altındaki kaynaklar, ikili dosyalar ve 1 MB üstü kaynaklar kapsam dışıdır.
+## Var olan projeye ekleme
 
-Python’da `# flake8: noqa`, `pytest.param(marks=...)` ve `pytest.skip()`; JS/TS’de `test.concurrent.skip` ve `xtest`; Rust’ta `#[cfg_attr(..., ignore)]` tarama kapsamında değildir. İşaretsiz eski bir satırı başka bir fonksiyona taşımak yeni susturma sayılabilir. Tarih hesapları UTC’ye göre yapılır. Bozuk kayıt varsa `gunluk` çıkış kodu 1 verir.
+1. Depo kökünde `simdilik sahipsiz` çalıştır. Önce test atlamalarına bakmak için `simdilik sahipsiz --tur test` kullan.
+2. Üçüncü taraf ve üretilen kaynakları gerekiyorsa `simdilik.toml` ile hariç tut. Üzerinde çalışacağın geçici susturmalar için `simdilik ekle` ile kayıt aç ve işareti ekle.
+3. PR denetimine `simdilik denetle --taban main` ekle. Komut, ana dalla ortak atada bulunan eski sahipsiz susturmaları yeni ihlal olarak saymaz.
+
+### Türler ve filtreleme
+
+| Tür | Örnekler |
+| --- | --- |
+| `test` | pytest ve unittest dekoratörleri, `pytestmark`, `pytest.param(marks=...)`, JS/TS’de `test.skip.each`, `it.concurrent.skip` ve `xtest`, Rust’ta `ignore` ve `cfg_attr(..., ignore)` |
+| `lint` | Python’da `noqa` (Ruff ve Flake8 dosya başı yönergeleri dahil), `eslint-disable`, Rust’ta `allow` |
+| `tip` | `type: ignore`, `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck` |
+| `kapsam` | `pragma: no cover` |
+| `guvenlik` | `nosec` |
+
+`simdilik sahipsiz --tur test --tur tip` bu türlerden en az birini taşıyan satırları listeler. Komut satırındaki türler ayardaki seçimle kesişir. Bir satır listede bir kez görünür ve taşıdığı her türün özetine eklenir. JSON çıktısında tüm türleri `turler` alanında görebilirsin.
+
+### Ayar dosyası
+
+Depo kökünde isteğe bağlı `simdilik.toml`:
+
+```toml
+haric = ["vendor/", "src/uretilen/*.py", "ornekler/**/*.ts"]
+turler = ["test", "tip"]
+```
+
+- `haric` yolları depo köküne göredir. Sondaki `/` bir klasörün tamamını kapsar. Desenlerde `*` eğik çizgiyi geçmez, `**` alt klasörlere de uzanır. Her derinlikteki `node_modules` klasörleri varsayılan olarak kapsam dışıdır.
+- `turler` verilmezse tüm türler sayılır. Bir satır, seçili türlerden en az birini taşıyorsa sayılır. Tür seçimi işaret taramasını etkilemez. Hariç dosyaların işaretleri de taranmaz. Açık bir kaydın tek işareti hariç dosyadaysa kayıt işaretsiz görünür.
+- Geçersiz ayar çıkış kodu 2 verir. `denetle --taban` iki taramada da güncel ayarı kullanır. Ortak ataya göre eklenen her hariç yol ve seçimden çıkarılan her tür için bilgi verir. Tabandaki geçersiz ayar uyarı verir.
+
+### Tarama sınırları
+
+Tarama, Git’in izlediği ve yok saymadığı izlenmeyen kaynak dosyalarını kapsar. `.simdilik/` altındaki kaynaklar, ikili dosyalar ve 1 MB üstü kaynaklar kapsam dışıdır.
+
+Python’da yorumlar, dekoratörler ve pytest ifadeleri sözdizimiyle taranır. Çok satırlı bir ifadenin içindeki işaret veya kalıcı gerekçe ifadenin ilk satırındaki diğer susturmaları da kapsar. Geçersiz Python dosyalarında uyarı verilir ve satır taraması yapılır. `pytest.skip()` ve `pytest.importorskip()` çağrıları kapsam dışıdır. Bu çağrılar çoğunlukla eksik paket veya dosya gibi ortam koşullarını ifade eder.
+
+Koşullu ifadelerle veya liste birleştirmeyle oluşturulan `marks` değerleri, `xtest.each`, `xit.each`, `test.skip.concurrent` ve iç içe ya da çok satırlı Rust `cfg_attr` ifadeleri tarama kapsamı dışındadır.
+
+JS/TS ve Rust susturmaları satır tabanlı aranır. Çok satırlı ifadeler ve farklı isimlerle çağrılan araçlar eksik eşleşebilir. İşaretsiz eski bir satırı başka bir fonksiyona taşımak yeni susturma sayılabilir. Tarih hesapları UTC’ye göre yapılır. Bozuk kayıt varsa `gunluk` çıkış kodu 1 verir.
 
 ## GitHub Actions
 
@@ -79,7 +116,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: kayraozerk/simdilik@v0.1.0
+      - uses: kayraozerk/simdilik@v0.2.0
         with:
           komut: denetle --taban origin/${{ github.base_ref }}
 ```
