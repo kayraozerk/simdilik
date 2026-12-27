@@ -1,10 +1,12 @@
+import sys
 import tomllib
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from .records import deadline, record_path, validate_record
-from .repository import MAX_SIZE, is_record
+from .repository import MAX_SIZE, SETTINGS_FILE, UsageError, is_record
 from .scanner import scan, supported
+from .settings import TYPES, Settings, parse_settings
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,8 @@ class Issue:
 
 @dataclass
 class Snapshot:
+    settings: Settings = field(default_factory=Settings)
+    stored_settings: Settings | None = None
     records: dict = field(default_factory=dict)
     record_files: dict = field(default_factory=dict)
     markers: list = field(default_factory=list)
@@ -28,6 +32,17 @@ class Snapshot:
     format_issues: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     scopes_by_file: dict = field(default_factory=dict)
+
+    def scans(self, path):
+        return is_record(path) or (supported(path) and self.settings.includes(path))
+
+    def unowned(self, types=None):
+        selected = self.settings.types if types is None else self.settings.types & types
+        return [
+            item
+            for item in self.suppressions
+            if item.unowned and not selected.isdisjoint(item.types)
+        ]
 
     def read_record(self, path, data):
         self.record_files[path] = None
@@ -94,14 +109,22 @@ class Snapshot:
                 )
 
 
+def working_settings(repo):
+    try:
+        (repo.root / SETTINGS_FILE).lstat()
+    except FileNotFoundError:
+        return Settings()
+    return parse_settings(repo.read(SETTINGS_FILE))
+
+
 def working_snapshot(repo):
-    snapshot = Snapshot()
+    snapshot = Snapshot(settings=working_settings(repo))
     paths = set(repo.files())
     directory = repo.root / ".simdilik"
     if not directory.is_symlink():
         paths.update(f".simdilik/{path.name}" for path in directory.glob("*.toml"))
     for path in sorted(paths):
-        if not (is_record(path) or supported(path)):
+        if not snapshot.scans(path):
             continue
         data = repo.read(path)
         if data is not None or (is_record(path) and (repo.root / path).is_symlink()):
@@ -109,18 +132,27 @@ def working_snapshot(repo):
     return snapshot
 
 
-def base_snapshot(repo, base):
-    snapshot = Snapshot()
+def base_snapshot(repo, base, settings=None):
+    snapshot = Snapshot(settings=settings if settings is not None else Settings())
     entries = {
         path: (oid, size)
         for path, (oid, size) in sorted(repo.tree(base).items())
-        if is_record(path) or supported(path)
+        if path == SETTINGS_FILE or snapshot.scans(path)
     }
     blobs = repo.blobs(
         dict.fromkeys(oid for oid, size in entries.values() if size <= MAX_SIZE)
     )
     for path, (oid, size) in entries.items():
-        snapshot.read(path, bytes(blobs[oid]) if size <= MAX_SIZE else None)
+        data = bytes(blobs[oid]) if size <= MAX_SIZE else None
+        if path == SETTINGS_FILE:
+            try:
+                snapshot.stored_settings = parse_settings(data)
+            except UsageError as error:
+                print(f"Uyarı: Tabandaki {error}", file=sys.stderr)
+        else:
+            snapshot.read(path, data)
+    if SETTINGS_FILE not in entries:
+        snapshot.stored_settings = Settings()
     return snapshot
 
 
@@ -165,7 +197,9 @@ def history_issues(current, baseline):
 def suppression_issues(current, baseline, renames):
     old_by_text = defaultdict(lambda: defaultdict(Counter))
     for item in baseline.suppressions:
-        if item.unowned or item.identifiers:
+        if (
+            item.unowned or item.identifiers
+        ) and not baseline.settings.types.isdisjoint(item.types):
             path = renames.get(item.path, item.path)
             old_by_text[path, item.text][item.scope][item.identifiers] += 1
     old_fallback = {
@@ -204,7 +238,7 @@ def suppression_issues(current, baseline, renames):
         return None
 
     marked = [item for item in current.suppressions if item.identifiers]
-    unowned = [item for item in current.suppressions if item.unowned]
+    unowned = current.unowned()
     for exact in (True, False):
         # Reserve retained IDs and diagnose exact matches before using weaker matches.
         marked = [
@@ -242,7 +276,19 @@ def audit(repo, current, ref, today):
     old_issues = Counter()
     if ref is not None:
         base = repo.merge_base(ref)
-        baseline = base_snapshot(repo, base)
+        baseline = base_snapshot(repo, base, current.settings)
+        previous = baseline.stored_settings
+        if previous is not None:
+            for pattern in current.settings.excluded:
+                if pattern not in previous.excluded:
+                    print(
+                        f"Bilgi: {SETTINGS_FILE} taramayı daraltıyor, yeni haric değeri: {pattern}"
+                    )
+            for kind in TYPES:
+                if kind in previous.types - current.settings.types:
+                    print(
+                        f"Bilgi: {SETTINGS_FILE} taramayı daraltıyor, çıkarılan tür: {kind}"
+                    )
         renames = repo.renames(base)
         old_issues.update(
             (renames.get(issue.path, issue.path), issue.identity)
@@ -263,7 +309,7 @@ def audit(repo, current, ref, today):
 
     for issue in sorted(violations, key=lambda item: (item.path, item.line)):
         issue.show()
-    unowned = sum(item.unowned for item in current.suppressions)
+    unowned = len(current.unowned())
     expired = sum(
         "kapandi" not in record and deadline(record) < today
         for record in current.records.values()

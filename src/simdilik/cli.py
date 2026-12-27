@@ -3,12 +3,13 @@ import json
 import re
 import statistics
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, date, datetime
 
-from .audit import audit, working_snapshot
+from .audit import audit, working_settings, working_snapshot
 from .records import deadline, new_id, parse_deadline, require_text, write_record
 from .repository import Repository, UsageError, repository_root
+from .settings import TYPES
 
 
 class Parser(argparse.ArgumentParser):
@@ -69,6 +70,7 @@ def parser():
         commands.add_parser(name, help=help_text).add_argument(
             "--json", action="store_true"
         )
+    commands.choices["sahipsiz"].add_argument("--tur", action="append", choices=TYPES)
     return cli
 
 
@@ -225,21 +227,27 @@ def blame_ages(repo, path, today):
     return ages
 
 
-def unowned(repo, snapshot, today, as_json):
+def unowned(repo, snapshot, today, as_json, types):
     by_file = {}
     rows = []
-    for item in snapshot.suppressions:
-        if item.unowned:
-            if item.path not in by_file:
-                by_file[item.path] = blame_ages(repo, item.path, today)
-            rows.append(
-                {
-                    "dosya": item.path,
-                    "satir": item.line,
-                    "metin": item.text,
-                    "yas_gun": by_file[item.path].get(item.line),
-                }
-            )
+    selected = set(types) if types else None
+    if selected and (excluded := selected - snapshot.settings.types):
+        print(
+            f"Uyarı: --tur {', '.join(sorted(excluded))} simdilik.toml içindeki turler listesinde yok.",
+            file=sys.stderr,
+        )
+    for item in snapshot.unowned(selected):
+        if item.path not in by_file:
+            by_file[item.path] = blame_ages(repo, item.path, today)
+        rows.append(
+            {
+                "dosya": item.path,
+                "satir": item.line,
+                "metin": item.display,
+                "yas_gun": by_file[item.path].get(item.line),
+                "turler": list(item.types),
+            }
+        )
     rows.sort(
         key=lambda row: (
             row["yas_gun"] is None,
@@ -258,7 +266,10 @@ def unowned(repo, snapshot, today, as_json):
                 if age is None
                 else f"satır en son {age} gün önce değişti"
             )
-            print(f"{row['dosya']}:{row['satir']}  {detail}  {row['metin']}")
+            kinds = ", ".join(row["turler"])
+            print(f"{row['dosya']}:{row['satir']}  [{kinds}]  {detail}  {row['metin']}")
+        counts = Counter(kind for row in rows for kind in row["turler"])
+        print("Türlere göre: " + ", ".join(f"{kind}: {counts[kind]}" for kind in TYPES))
     return 0
 
 
@@ -305,6 +316,7 @@ def main(argv=None):
     try:
         repo = Repository(repository_root())
         if args.command == "ekle":
+            working_settings(repo)
             add_record(repo, args, today)
             return 0
         snapshot = working_snapshot(repo)
@@ -325,7 +337,7 @@ def main(argv=None):
         if args.command == "liste":
             return list_records(snapshot, today, args.json)
         if args.command == "sahipsiz":
-            return unowned(repo, snapshot, today, args.json)
+            return unowned(repo, snapshot, today, args.json, args.tur)
         return report(snapshot, today, args.json)
     except (UsageError, ValueError, OSError) as error:
         print(f"Hata: {error}", file=sys.stderr)

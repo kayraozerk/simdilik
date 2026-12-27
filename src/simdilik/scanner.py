@@ -4,10 +4,11 @@ import re
 import tokenize
 from bisect import bisect_right
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 from .repository import MAX_SIZE, RECORD_DIR
+from .settings import TYPES
 
 PYTHON = {".py", ".pyi"}
 JAVASCRIPT = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}
@@ -15,9 +16,11 @@ SUPPORTED = PYTHON | JAVASCRIPT | {".rs"}
 MARKER = re.compile(r"\b(?:şimdilik|simdilik)\(([^()\r\n]*)\)\s*:")
 PERMANENT = re.compile(r"\b(?:kalıcı|kalici):\s*", re.IGNORECASE)
 PY_COMMENT = re.compile(
-    r"#\s*(?:(?:ruff:\s*)?noqa\b(?:[ \t]*:[ \t]*[A-Z]+\d+(?:[ \t]*,[ \t]*[A-Z]+\d+)*)?"
-    r"|type:\s*ignore\b(?:\[[^\]]*\])?|nosec\b(?:[ \t]+B\d+(?:[ ,\t]+B\d+)*)?"
-    r"|pragma:\s*no\s+cover\b)",
+    r"#\s*(?:(?P<lint>(?:(?:ruff|flake8):\s*)?noqa\b"
+    r"(?:[ \t]*:[ \t]*[A-Z]+\d+(?:[ \t]*,[ \t]*[A-Z]+\d+)*)?)"
+    r"|(?P<tip>type:\s*ignore\b(?:\[[^\]]*\])?)"
+    r"|(?P<guvenlik>nosec\b(?:[ \t]+B\d+(?:[ ,\t]+B\d+)*)?)"
+    r"|(?P<kapsam>pragma:\s*no\s+cover\b))",
     re.IGNORECASE,
 )
 PY_DECORATOR = re.compile(
@@ -25,16 +28,24 @@ PY_DECORATOR = re.compile(
 )
 JS_RULE = r"[@\w][\w@/-]*"
 JS_COMMENT = re.compile(
-    rf"(?<!\w)(?:eslint-disable(?:-next-line|-line)?\b"
-    rf"(?:[ \t]+{JS_RULE}(?:[ \t]*,[ \t]*{JS_RULE})*)?"
-    r"|(?:@ts-ignore|@ts-expect-error)\b)"
+    rf"(?<!\w)(?:(?P<lint>eslint-disable(?:-next-line|-line)?\b"
+    rf"(?:[ \t]+{JS_RULE}(?:[ \t]*,[ \t]*{JS_RULE})*)?)"
+    r"|(?P<tip>@ts-(?:ignore|expect-error|nocheck)\b))"
 )
 JS_SKIP = re.compile(
-    r"(?<![\w.])(?:(?:it|test|describe)\s*\.\s*skip(?:\s*\.\s*each)?|xit|xdescribe)\s*\("
+    r"(?<![\w.])(?:(?:it|test|describe)\s*\.\s*(?:concurrent\s*\.\s*)?"
+    r"skip(?:\s*\.\s*each)?|xit|xtest|xdescribe)\s*\("
 )
-RUST_SKIP = re.compile(r"#!?\s*\[\s*(?:ignore\b|allow\s*\()")
+RUST_ATTRIBUTE = re.compile(
+    r"#!?\s*\[\s*(?:(?P<test>ignore\b)|(?P<lint>allow\s*\()|cfg_attr\s*\()"
+)
+RUST_ARGUMENT = re.compile(r"[(),]")
+RUST_CONDITIONAL_IGNORE = re.compile(r"\s*ignore\s*(?=[=,)])")
+RUST_CONDITIONAL_ALLOW = re.compile(r"\s*allow\s*\(")
 JS_TOKEN = re.compile(r"""//|/\*|["'`/]""")
 RUST_TOKEN = re.compile(r"""//|/\*|\b(?:r|br|cr)(?P<hashes>#{0,255})"|["']""")
+RUST_BLOCK = re.compile(r"/\*|\*/")
+RUST_STRING = re.compile(r'"(?:\\[\s\S]|[^"\\])*"')
 RUST_CHAR = re.compile(r"'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|[^\n])|[^'\\\n])'")
 LINE_LITERAL = {
     quote: re.compile(rf"{quote}(?:\\[^\n]|[^{quote}\\\n])*(?:{quote}|\\?)")
@@ -65,10 +76,31 @@ class Suppression:
     identifiers: tuple[str, ...]
     permanent: bool
     scope: tuple[str, ...]
+    types: tuple[str, ...]
+    display: str
 
     @property
     def unowned(self):
         return not self.identifiers and not self.permanent
+
+
+@dataclass
+class Span:
+    end: int
+    types: set[str] = field(default_factory=set)
+    details: set[int] = field(default_factory=set)
+
+
+def add_span(spans, start, end, types, details=(), *, separate=False):
+    if types:
+        span = spans.setdefault((start, separate), Span(start))
+        span.end = max(span.end, end)
+        span.types.update(types)
+        span.details.update(details)
+
+
+def comment_types(pattern, comment):
+    return {match.lastgroup for match in pattern.finditer(comment)}
 
 
 @dataclass
@@ -117,11 +149,44 @@ def python_scan(data):
                 for name in node.names
             )
 
-    def is_skip(expression):
-        if isinstance(expression, ast.Call):
-            expression = expression.func
+    def resolved_name(expression):
         root, separator, rest = dotted_name(expression).partition(".")
-        return PY_DECORATOR.fullmatch(aliases.get(root, root) + separator + rest)
+        return aliases.get(root, root) + separator + rest
+
+    def record_marks(node, expression):
+        values = (
+            expression.elts
+            if isinstance(expression, (ast.List, ast.Tuple))
+            else [expression]
+        )
+        matched = [
+            value.lineno
+            for value in values
+            if PY_DECORATOR.fullmatch(
+                resolved_name(value.func if isinstance(value, ast.Call) else value)
+            )
+        ]
+        if matched:
+            # An owner inside pytest.param covers only the parameter.
+            separate = (
+                isinstance(node, ast.Call)
+                and resolved_name(node.func) == "pytest.param"
+                and (node.lineno, False) in spans
+                and any(
+                    MARKER.search(comment) or has_permanent_reason(comment)
+                    for line in range(node.lineno + 1, node.end_lineno + 1)
+                    for _, _, comment in comments.get(line, ())
+                )
+            )
+            add_span(
+                spans,
+                node.lineno,
+                node.end_lineno,
+                {"test"},
+                matched,
+                separate=separate,
+            )
+        return bool(matched)
 
     comments = defaultdict(list)
     spans = {}
@@ -130,8 +195,7 @@ def python_scan(data):
         if token.type == tokenize.COMMENT:
             line, column = token.start
             comments[line].append((column, token.end[1], token.string))
-            if PY_COMMENT.search(token.string):
-                spans[line] = line
+            add_span(spans, line, line, comment_types(PY_COMMENT, token.string))
 
     def visit(node, scope=()):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -139,8 +203,7 @@ def python_scan(data):
             for number in range(node.lineno, node.end_lineno + 1):
                 scopes[number] = scope
             for decorator in node.decorator_list:
-                if is_skip(decorator):
-                    spans[decorator.lineno] = decorator.end_lineno
+                if record_marks(decorator, decorator):
                     scopes[decorator.lineno] = scope
         if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -148,13 +211,11 @@ def python_scan(data):
                 isinstance(target, ast.Name) and target.id == "pytestmark"
                 for target in targets
             ):
-                values = (
-                    node.value.elts
-                    if isinstance(node.value, (ast.List, ast.Tuple))
-                    else [node.value]
-                )
-                if any(is_skip(value) for value in values):
-                    spans[node.lineno] = node.end_lineno
+                record_marks(node, node.value)
+        if isinstance(node, ast.Call) and resolved_name(node.func) == "pytest.param":
+            for keyword in node.keywords:
+                if keyword.arg == "marks":
+                    record_marks(node, keyword.value)
         for child in ast.iter_child_nodes(node):
             visit(child, scope)
 
@@ -180,9 +241,18 @@ def c_regions(source, javascript):
             if kind == "//":
                 closing = source.find("\n", end)
                 end = closing if closing != -1 else len(source)
-            else:
+            elif javascript:
                 closing = source.find("*/", end)
                 end = closing + 2 if closing != -1 else len(source)
+            else:
+                depth = 1
+                for delimiter in RUST_BLOCK.finditer(source, end):
+                    depth += 1 if delimiter[0] == "/*" else -1
+                    if depth == 0:
+                        end = delimiter.end()
+                        break
+                else:
+                    end = len(source)
         elif not javascript and token["hashes"] is not None:
             delimiter = '"' + token["hashes"]
             closing = source.find(delimiter, end)
@@ -209,8 +279,12 @@ def c_regions(source, javascript):
                 continue
             end = regex.end()
         else:
-            template = JS_TEMPLATE.match(source, start) if kind == "`" else None
-            end = (template or LINE_LITERAL[kind].match(source, start)).end()
+            literal = None
+            if kind == "`":
+                literal = JS_TEMPLATE.match(source, start)
+            elif not javascript:
+                literal = RUST_STRING.match(source, start)
+            end = (literal or LINE_LITERAL[kind].match(source, start)).end()
         yield start, end, is_comment
         position = end
 
@@ -239,6 +313,30 @@ def without_regions(line, regions):
     return " ".join(chunks)
 
 
+def rust_types(code):
+    types = set()
+    for attribute in RUST_ATTRIBUTE.finditer(code):
+        if attribute.lastgroup:
+            types.add(attribute.lastgroup)
+            continue
+        # The first argument is the condition. Only direct attributes after it
+        # can suppress anything, even when the condition contains nested calls.
+        depth = 0
+        for token in RUST_ARGUMENT.finditer(code, attribute.end()):
+            if token[0] == "(":
+                depth += 1
+            elif token[0] == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif token[0] == "," and depth == 0:
+                if RUST_CONDITIONAL_IGNORE.match(code, token.end()):
+                    types.add("test")
+                elif RUST_CONDITIONAL_ALLOW.match(code, token.end()):
+                    types.add("lint")
+    return types
+
+
 def line_scan(source, suffix):
     lines = source.split("\n")
     comments = {}
@@ -250,10 +348,10 @@ def line_scan(source, suffix):
             code, sign, comment = line.partition("#")
             if sign:
                 comments[number] = [(len(code), len(line), sign + comment)]
-            if PY_COMMENT.search(sign + comment) or (
-                code.lstrip().startswith("@") and PY_DECORATOR.match(code.lstrip()[1:])
-            ):
-                spans[number] = number
+            types = comment_types(PY_COMMENT, sign + comment)
+            if code.lstrip().startswith("@") and PY_DECORATOR.match(code.lstrip()[1:]):
+                types.add("test")
+            add_span(spans, number, number, types)
             continue
         line_regions = regions.get(number, ())
         parts = [
@@ -262,13 +360,15 @@ def line_scan(source, suffix):
         if parts:
             comments[number] = parts
         code = without_regions(line, line_regions)
-        if javascript and (
-            any(JS_COMMENT.search(comment) for _, _, comment in parts)
-            or JS_SKIP.search(code)
-        ):
-            spans[number] = number
-        if suffix == ".rs" and RUST_SKIP.search(code):
-            spans[number] = number
+        if javascript:
+            types = set().union(
+                *(comment_types(JS_COMMENT, text) for _, _, text in parts)
+            )
+            if JS_SKIP.search(code):
+                types.add("test")
+        else:
+            types = rust_types(code)
+        add_span(spans, number, number, types)
     return lines, comments, spans, {}
 
 
@@ -356,8 +456,8 @@ def scan(path, data):
         for identifier in identifiers
     ]
     suppressions = []
-    for number, end in sorted(spans.items()):
-        covered = list(range(number, end + 1))
+    for (number, _), span in sorted(spans.items()):
+        covered = list(range(number, span.end + 1))
         previous = comments.get(number - 1, ())
         if previous and not without_regions(lines[number - 2], previous).strip():
             covered.insert(0, number - 1)
@@ -370,9 +470,25 @@ def scan(path, data):
             for _, _, comment in comments.get(line, ())
         )
         text = suppression_text(lines[number - 1], comments.get(number, ()), suffix)
+        display = " … ".join(
+            [
+                text,
+                *(
+                    suppression_text(lines[line - 1], comments.get(line, ()), suffix)
+                    for line in sorted(span.details - {number})
+                ),
+            ]
+        )
         suppressions.append(
             Suppression(
-                path, number, text, identifiers, permanent, scopes.get(number, ())
+                path,
+                number,
+                text,
+                identifiers,
+                permanent,
+                scopes.get(number, ()),
+                tuple(kind for kind in TYPES if kind in span.types),
+                display,
             )
         )
     return SourceScan(findings, suppressions, warning, named_scopes)

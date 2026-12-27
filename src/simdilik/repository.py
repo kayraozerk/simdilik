@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 RECORD_DIR = ".simdilik"
+SETTINGS_FILE = "simdilik.toml"
 MAX_SIZE = 1_000_000
 
 
@@ -92,7 +93,9 @@ class Repository:
                 continue
             metadata, path = entry.split(b"\t", 1)
             mode, kind, oid, size = metadata.split()
-            if kind == b"blob" and mode != b"120000":
+            if path == SETTINGS_FILE.encode() and mode in {b"120000", b"160000"}:
+                blobs[SETTINGS_FILE] = (oid.decode("ascii"), MAX_SIZE + 1)
+            elif kind == b"blob" and mode != b"120000":
                 blobs[os.fsdecode(path)] = (oid.decode("ascii"), int(size))
         return blobs
 
