@@ -2,9 +2,11 @@ import json
 import os
 import re
 import secrets
+import stat
+from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from .repository import RECORD_DIR, UsageError
 
@@ -22,7 +24,7 @@ def record_path(identifier):
 def new_id(directory):
     while True:
         identifier = "".join(secrets.choice(ALPHABET) for _ in range(4))
-        if not (directory / record_path(identifier)).exists():
+        if not os.path.lexists(directory / record_path(identifier)):
             return identifier
 
 
@@ -98,7 +100,7 @@ def toml_line(field, value):
     return f"{field} = {value}"
 
 
-def write_record(root, record, *, create=False):
+def write_record(root, record, *, create=False, source_edit=None):
     relative_path = record_path(record["id"])
     validate_record(relative_path, record)
     path = root / relative_path
@@ -113,17 +115,39 @@ def write_record(root, record, *, create=False):
     for extension in record.get("uzatma", []):
         lines.extend(("", "[[uzatma]]"))
         lines.extend(toml_line(field, extension[field]) for field in EXTENSION)
-    content = "\n".join(lines) + "\n"
+    content = ("\n".join(lines) + "\n").encode("utf-8")
     if create:
-        with path.open("x", encoding="utf-8") as stream:
-            stream.write(content)
-        return
+        with TemporaryDirectory(dir=path.parent) as directory:
+            temporary = Path(directory) / path.name
+            temporary.write_bytes(content)
+            try:
+                os.link(temporary, path)
+                if source_edit:
+                    os.replace(*source_edit)
+            except (OSError, KeyboardInterrupt):
+                # A signal can arrive just after either filesystem operation.
+                if (
+                    source_edit
+                    and source_edit[0].exists()
+                    and path.exists()
+                    and temporary.samefile(path)
+                ):
+                    path.unlink()
+                raise
+    else:
+        with staged_file(path, content, stat.S_IMODE(path.stat().st_mode)) as temporary:
+            os.replace(temporary, path)
+    return path
+
+
+@contextmanager
+def staged_file(path, content, mode):
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
-            stream.write(content.encode("utf-8"))
+            stream.write(content)
             stream.close()
-            temporary.chmod(path.stat().st_mode & 0o777)
-            os.replace(temporary, path)
+            temporary.chmod(mode)
+            yield temporary
         finally:
             temporary.unlink(missing_ok=True)

@@ -412,7 +412,7 @@ def scan(path, data):
             RecursionError,
         ):
             named_scopes = None
-            warning = f"{path}:1  Python çözümlenemedi, satır taraması kullanıldı."
+            warning = "Python çözümlenemedi, satır taraması kullanıldı."
             lines, comments, spans, scopes = line_scan(
                 data.decode("utf-8", errors="replace"), suffix
             )
@@ -420,7 +420,9 @@ def scan(path, data):
         try:
             source = data.decode("utf-8-sig")
         except UnicodeError:
-            warning = f"{path}:1  UTF-8 çözümlenemedi, satır taramasında geçersiz baytlar değiştirildi."
+            warning = (
+                "UTF-8 çözümlenemedi, satır taramasında geçersiz baytlar değiştirildi."
+            )
             source = data.decode("utf-8-sig", errors="replace")
         lines, comments, spans, scopes = line_scan(source, suffix)
 

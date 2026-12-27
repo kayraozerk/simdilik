@@ -1,12 +1,14 @@
 import argparse
 import json
 import re
+import shlex
 import statistics
 import sys
 from collections import Counter, defaultdict
 from datetime import UTC, date, datetime
 
-from .audit import audit, working_settings, working_snapshot
+from .audit import Diagnostic, audit, working_settings, working_snapshot
+from .placement import add_at_location
 from .records import deadline, new_id, parse_deadline, require_text, write_record
 from .repository import Repository, UsageError, repository_root
 from .settings import TYPES
@@ -40,7 +42,7 @@ class Parser(argparse.ArgumentParser):
         )
 
 
-def parser():
+def parser(audit_format):
     cli = Parser(prog="simdilik", description="Geçici kod susturmalarını takip et.")
     commands = cli.add_subparsers(dest="command", required=True, metavar="KOMUT")
     add = commands.add_parser("ekle", help="Kayıt aç.")
@@ -49,6 +51,7 @@ def parser():
     add.add_argument("--bitis", required=True)
     add.add_argument("--sahip")
     add.add_argument("--bedel")
+    add.add_argument("--yer", metavar="DOSYA:SATIR")
     extend = commands.add_parser("uzat", help="Kayıt süresini uzat.")
     extend.add_argument("id", metavar="ID")
     extend.add_argument("--bitis", required=True)
@@ -60,6 +63,9 @@ def parser():
     close.add_argument("--kim")
     check = commands.add_parser("denetle", help="Kayıtları ve değişiklikleri denetle.")
     check.add_argument("--taban", metavar="REF")
+    check.add_argument(
+        "--bicim", choices=("metin", "github", "json"), default=audit_format
+    )
     daily = commands.add_parser("gunluk", help="Bitiş tarihlerini kontrol et.")
     daily.add_argument("--yaklasan", default="7", metavar="GÜN")
     for name, help_text in (
@@ -85,7 +91,7 @@ def actor(repo, explicit, flag):
     return name
 
 
-def add_record(repo, args, today):
+def add_record(repo, args, today, settings):
     require_text(args.ne, "ne")
     require_text(args.neden, "neden")
     end = parse_deadline(args.bitis, today)
@@ -102,7 +108,10 @@ def add_record(repo, args, today):
     }
     if args.bedel is not None:
         record["bedel"] = args.bedel
-    write_record(repo.root, record, create=True)
+    if args.yer is None:
+        write_record(repo.root, record, create=True)
+    else:
+        add_at_location(repo, settings, args.yer, record)
     print(f"şimdilik({record['id']}): {' '.join(args.ne.split())}")
 
 
@@ -310,20 +319,28 @@ def report(snapshot, today, as_json):
     return 0
 
 
-def main(argv=None):
-    args = parser().parse_args(argv)
+def action_main(command):
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        print("Hata: Komutun tırnaklarını kontrol et.", file=sys.stderr)
+        return 2
+    return main(argv, audit_format="github")
+
+
+def main(argv=None, *, audit_format="metin"):
+    args = parser(audit_format).parse_args(argv)
     today = datetime.now(UTC).date()
     try:
         repo = Repository(repository_root())
         if args.command == "ekle":
-            working_settings(repo)
-            add_record(repo, args, today)
+            add_record(repo, args, today, working_settings(repo))
             return 0
         snapshot = working_snapshot(repo)
-        for warning in snapshot.warnings:
-            print(f"Uyarı: {warning}", file=sys.stderr)
         if args.command == "denetle":
-            return audit(repo, snapshot, args.taban, today)
+            return audit(repo, snapshot, args.taban, today, args.bicim)
+        for warning in snapshot.warnings:
+            print(f"Uyarı: {warning.text()}", file=sys.stderr)
         for issue in snapshot.format_issues:
             print(
                 f"Uyarı: {issue.path}:{issue.line}  {issue.description}",
@@ -340,5 +357,8 @@ def main(argv=None):
             return unowned(repo, snapshot, today, args.json, args.tur)
         return report(snapshot, today, args.json)
     except (UsageError, ValueError, OSError) as error:
-        print(f"Hata: {error}", file=sys.stderr)
+        if args.command == "denetle" and args.bicim == "github":
+            Diagnostic(f"Hata: {error}").annotate("error")
+        else:
+            print(f"Hata: {error}", file=sys.stderr)
         return 2

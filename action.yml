@@ -16,4 +16,4 @@ runs:
         SIMDILIK_KOMUT: ${{ inputs.komut }}
         PYTHONPATH: ${{ github.action_path }}/src
       run: |
-        python -P -c 'import shlex, sys; from simdilik.cli import main; sys.exit(main(shlex.split(sys.argv[1])))' "$SIMDILIK_KOMUT"
+        python -P -c 'import sys; from simdilik.cli import action_main; sys.exit(action_main(sys.argv[1]))' "$SIMDILIK_KOMUT"

@@ -973,3 +973,331 @@ def test_type_filter_warns_only_for_types_outside_config(repo):
     assert "--tur lint" in mixed.stderr
     assert json.loads(mixed.stdout)[0]["turler"] == ["test"]
     assert cli(repo, "sahipsiz", "--tur", "test").stderr == ""
+
+
+def test_package_a_audit_formats(repo):
+    (repo / "old.py").write_text("# simdilik(k7f3): eski işaret\n" + SKIP)
+    commit(repo)
+    (repo / "new.py").write_text(SKIP)
+    (repo / "broken.py").write_text("x = (\n")
+    (repo / "simdilik.toml").write_text('haric = ["vendor/"]')
+
+    result = cli(repo, "denetle", "--taban", "HEAD", "--bicim", "json", code=1)
+    report = json.loads(result.stdout)
+    assert result.stderr == ""
+    assert report["surum_bicimi"] == 1
+    assert report["sahipsiz"] == 1
+    assert [(row["dosya"], row["satir"]) for row in report["ihlaller"]] == [
+        ("new.py", 1)
+    ]
+    assert {row["dosya"] for row in report["uyarilar"]} == {"broken.py", "old.py"}
+    assert "vendor/" in report["bilgiler"][0]["mesaj"]
+
+    result = cli(repo, "denetle", "--taban", "HEAD", "--bicim", "github", code=1)
+    assert "::error file=new.py,line=1,title=İhlal::Yeni sahipsiz" in result.stdout
+    assert "::warning file=broken.py,line=1,title=Uyarı::Python" in result.stdout
+    assert "::warning file=old.py,line=1,title=Uyarı::Kayıtsız" in result.stdout
+    assert "::notice title=Bilgi::simdilik.toml" in result.stdout
+    assert result.stderr == ""
+
+
+def test_package_a_github_escapes_path_and_message(repo):
+    path = repo / "a%0A:,\r\n::warning title=ek.py"
+    path.write_text("# simdilik(%0A::warning,deneme): örnek\n" + SKIP)
+    lines = cli(repo, "denetle", "--bicim", "github", code=1).stdout.splitlines()
+    assert len(lines) == 2
+    assert "file=a%250A%3A%2C%0D%0A%3A%3Awarning title=ek.py,line=1" in lines[0]
+    assert "(%250A::warning,deneme)" in lines[0]
+    assert lines[1].startswith("::notice ")
+
+
+@pytest.mark.parametrize(
+    ("option", "prefix"),
+    [("", "::error"), ("--bicim=metin", "nested/test_a.py:1"), ("--bicim json", "{")],
+)
+def test_package_a_action_format_from_subdirectory(repo, option, prefix):
+    import shlex
+
+    cwd = repo / "nested"
+    cwd.mkdir()
+    (cwd / "test_a.py").write_text(SKIP)
+    action = (SOURCE.parent / "action.yml").read_text()
+    args = shlex.split(action.split("run: |\n", 1)[1].strip())
+    result = subprocess.run(
+        [sys.executable, *args[1:-1], f"denetle --taban HEAD {option}"],
+        cwd=cwd,
+        env={**os.environ, "PYTHONPATH": str(SOURCE)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert result.stdout.startswith(prefix)
+    assert "nested/test_a.py" in result.stdout
+
+
+PLACE = ("ekle", "--ne", "Örnek", "--neden", "Geçici", "--bitis", "7g", "--yer")
+
+
+@pytest.mark.parametrize(
+    ("suffix", "data", "line", "comment"),
+    [
+        ("py", b"\xef\xbb\xbf@unittest.skip\r\ndef test_a(): pass\r\n", 1, "#"),
+        ("py", b"# coding: latin-1\r\nif True:\r\n\tx = '\xe9'  # noqa", 3, "#"),
+        ("py", b"if True:\n    x = 1  # noqa\n", 2, "#"),
+        ("rs", b"\xef\xbb\xbf#![allow(unused)]\r\n", 1, "//"),
+        ("rs", b"#![allow(dead_code)]\n", 1, "//"),
+        ("rs", b"    #[ignore]", 1, "//"),
+    ],
+)
+def test_package_a_places_marker_and_preserves_source(
+    repo, suffix, data, line, comment
+):
+    path = repo / f"l:örnek.{suffix}"
+    path.write_bytes(data)
+    path.chmod(0o751)
+    cli(repo, *PLACE, f"{path.name}:{line}")
+    written = path.read_bytes()
+    bom = b"\xef\xbb\xbf" if data.startswith(b"\xef\xbb\xbf") else b""
+    lines = written[len(bom) :].splitlines(keepends=True)
+    inserted = lines.pop(line - 1)
+    assert bom + b"".join(lines) == data
+    assert inserted.endswith(b"\r\n" if b"\r\n" in data else b"\n")
+    original_line = lines[line - 1]
+    indent = original_line[: len(original_line) - len(original_line.lstrip())]
+    assert inserted.startswith(indent + comment.encode() + b" ")
+    assert path.stat().st_mode & 0o777 == 0o751
+    result = cli(repo, "denetle", "--taban", "HEAD")
+    assert "Sahipsiz susturma: 0" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("filename", "source", "line", "message"),
+    [
+        ("a.py", 's = """\n# noqa\n"""\n', 2, "işaretsiz susturma yok"),
+        ("a.py", "# kalıcı: gerekli\n" + SKIP, 2, "işaretsiz susturma yok"),
+        ("a.py", "x = 1 + \\\n    2  # noqa\n", 2, "elle ekle"),
+        ("a.py", "x = ( # noqa\n", 1, "elle ekle"),
+        ("a.js", "/* başlık\n*/ it.skip('x', f);\n", 2, "elle ekle"),
+        (
+            "a.jsx",
+            "const A = <div>\n{/* eslint-disable-next-line foo */}\n</div>",
+            2,
+            "elle ekle",
+        ),
+        ("a.tsx", "<div>\n{ok && test.skip('x')}\n</div>", 2, "elle ekle"),
+        ("a.js", "const s = `${f(`\nit.skip('x', g);\n`)}`;", 2, "elle ekle"),
+        ("a.ts", "it.skip('test', f);\n", 1, "elle ekle"),
+        (
+            "a.js",
+            "// eslint-disable-next-line no-undef\nit.skip('x', f);",
+            2,
+            "elle ekle",
+        ),
+        (
+            "a.py",
+            "# pylint: disable-next=unused-import\nimport os # noqa\n",
+            2,
+            "elle ekle",
+        ),
+        (
+            "a.rs",
+            "fn a() {}\n  // lint: ignore-next-line\n#[ignore]\n",
+            3,
+            "elle ekle",
+        ),
+        ("a.txt", "# noqa\n", 1, "kaynak dosyası seç"),
+    ],
+)
+def test_package_a_rejects_unsafe_placement(repo, filename, source, line, message):
+    path = repo / filename
+    path.write_text(source)
+    result = cli(repo, *PLACE, f"{filename}:{line}", code=2)
+    assert message in result.stderr
+    assert path.read_text() == source
+    assert not (repo / ".simdilik").exists()
+
+
+def test_package_a_rejects_symlinks_outside_and_exclusions(repo):
+    outside = repo.parent / "outside.py"
+    outside.write_text(SKIP)
+    (repo / "link.py").symlink_to(outside)
+    (repo / "alias").symlink_to(repo.parent, target_is_directory=True)
+    (repo / "ignored.py").write_text(SKIP)
+    (repo / ".gitignore").write_text("ignored.py\n")
+    for path in ("link.py", "alias/outside.py", str(outside), "ignored.py"):
+        cli(repo, *PLACE, f"{path}:1", code=2)
+    assert outside.read_text() == SKIP
+    assert not (repo / ".simdilik").exists()
+
+
+def test_package_a_rolls_back_if_source_write_fails(repo, monkeypatch, capsys):
+    from simdilik import placement
+    from simdilik.cli import main
+
+    monkeypatch.chdir(repo)
+    path = repo / "sample.py"
+    path.write_text(SKIP)
+
+    def fail_replace(temporary, destination):
+        assert temporary.is_file()
+        assert destination == path
+        assert len(list((repo / ".simdilik").glob("*.toml"))) == 1
+        raise OSError("ikinci yazma başarısız")
+
+    monkeypatch.setattr(placement.os, "replace", fail_replace)
+    assert main([*PLACE, "sample.py:1"]) == 2
+    assert "ikinci yazma başarısız" in capsys.readouterr().err
+    assert path.read_text() == SKIP
+    assert not list(repo.glob(".simdilik*"))
+
+
+def test_package_a_pre_commit_hook_sees_unstaged_changes(repo):
+    import shlex
+
+    hook = (SOURCE.parent / ".pre-commit-hooks.yaml").read_text()
+    entry = next(
+        line.strip().removeprefix("entry: ")
+        for line in hook.splitlines()
+        if line.strip().startswith("entry: ")
+    )
+    (repo / "sample.py").write_text("def test_example(): pass\n")
+    git(repo, "add", "sample.py")
+    (repo / "sample.py").write_text(SKIP)
+    assert "Yeni sahipsiz" in cli(repo, *shlex.split(entry)[1:], code=1).stdout
+
+
+def test_package_a_read_only_source(repo):
+    path = repo / "sample.py"
+    path.write_text(SKIP)
+    path.chmod(0o444)
+    assert "yazma izni" in cli(repo, *PLACE, "sample.py:1", code=2).stderr
+    assert path.read_text() == SKIP
+    assert not (repo / ".simdilik").exists()
+
+
+@pytest.mark.parametrize("step", ["link", "replace"])
+def test_package_a_interrupt_before_source_replacement(repo, monkeypatch, step):
+    from simdilik.cli import main
+
+    monkeypatch.chdir(repo)
+    path = repo / "sample.py"
+    path.write_text(SKIP)
+    operation = getattr(os, step)
+
+    def interrupt(source, destination):
+        if step == "link":
+            operation(source, destination)
+        assert len(list((repo / ".simdilik").glob("*.toml"))) == 1
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(os, step, interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        main([*PLACE, "sample.py:1"])
+    assert path.read_text() == SKIP
+    assert set(repo.iterdir()) == {path, repo / ".git"}
+
+
+def test_package_a_lock_recovery_message(repo):
+    from hashlib import sha256
+
+    path = repo / "sample.py"
+    path.write_text(SKIP)
+    lock = repo / f".simdilik-{sha256(b'sample.py').hexdigest()}.lock"
+    lock.touch()
+    error = cli(repo, *PLACE, "sample.py:1", code=2).stderr
+    assert lock.name in error and "sil" in error and "yeniden dene" in error
+    assert lock.exists() and path.read_text() == SKIP
+    assert not (repo / ".simdilik").exists()
+
+
+def test_package_a_absolute_path_through_parent_alias(repo):
+    alias = repo.parent / f"{repo.name}-alias"
+    alias.symlink_to(repo.parent, target_is_directory=True)
+    path = repo / "sample.py"
+    path.write_text(SKIP)
+    cli(repo, *PLACE, f"{alias / repo.name / path.name}:1")
+    assert path.read_text().startswith("# şimdilik(")
+
+
+def test_package_a_nfd_path(repo):
+    import unicodedata
+
+    path = repo / "örnek.py"
+    path.write_text(SKIP)
+    git(repo, "add", path.name)
+    name = unicodedata.normalize("NFD", path.name)
+    if not (repo / name).exists():
+        pytest.skip("Dosya sistemi Unicode normalleştirmesi yapmıyor.")
+    cli(repo, *PLACE, f"{name}:1")
+    assert path.read_text().startswith("# şimdilik(")
+
+
+def test_package_a_next_line_directive_crlf(repo):
+    path = repo / "sample.py"
+    original = b"# noinspection PyUnusedImports\r\nimport os  # noqa\r\n"
+    path.write_bytes(original)
+    assert "elle ekle" in cli(repo, *PLACE, "sample.py:2", code=2).stderr
+    assert path.read_bytes() == original
+    assert not (repo / ".simdilik").exists()
+
+
+@pytest.mark.parametrize(
+    ("suffix", "prefix", "target"),
+    [
+        (
+            "py",
+            '# /// script\n# requires-python = ">=3.11"\n',
+            "# dependencies = []  # noqa: E501\n# ///\nprint(1)\n",
+        ),
+        (
+            "py",
+            "import subprocess\n# nosemgrep: kural\n",
+            "subprocess.run(x, shell=True)  # nosec\n",
+        ),
+        ("py", "  # Açıklama\n", SKIP),
+        ("rs", "// nosemgrep\n", "#[allow(unused)]\n"),
+        ("rs", "/* açıklama\n   son satır */\n", "#[ignore]\n"),
+        ("rs", "/* açıklama\n/// son satır */\n", "#[ignore]\n"),
+        ("rs", "/* bir */ /* iki */\n", "#[ignore]\n"),
+        ("rs", "//// bölüm\n", "#[ignore]\n"),
+    ],
+)
+def test_package_a_comment_only_previous_line(repo, suffix, prefix, target):
+    path = repo / f"sample.{suffix}"
+    original = (prefix + target).encode()
+    path.write_bytes(original)
+    number = len(prefix.splitlines()) + 1
+    result = cli(repo, *PLACE, f"{path.name}:{number}", code=2)
+    assert "elle ekle" in result.stderr
+    assert path.read_bytes() == original
+    assert not (repo / ".simdilik").exists()
+
+
+@pytest.mark.parametrize(
+    ("suffix", "prefix", "target"),
+    [
+        ("rs", "    /// Açıklama\n", "#[ignore]\n"),
+        ("rs", "//! Modül\n", "#![allow(unused)]\n"),
+        ("rs", "fn a() {} /* açıklama */\n", "#[ignore]\n"),
+        ("py", "x = 1  # açıklama\n", SKIP),
+        ("py", "# açıklama\n\n", SKIP),
+    ],
+)
+def test_package_a_allows_doc_comments_and_code(repo, suffix, prefix, target):
+    path = repo / f"sample.{suffix}"
+    path.write_text(prefix + target)
+    number = len(prefix.splitlines()) + 1
+    cli(repo, *PLACE, f"{path.name}:{number}")
+    assert path.read_text().startswith(prefix)
+    assert "Sahipsiz susturma: 0" in cli(repo, "denetle").stdout
+
+
+def test_package_a_symlink_loop_outside_root(repo):
+    loop = repo.parent / f"{repo.name}-loop"
+    loop.symlink_to(loop, target_is_directory=True)
+    try:
+        result = cli(repo, *PLACE, f"{loop}/sample.py:1", code=2)
+    finally:
+        loop.unlink()
+    assert "döngüsel" in result.stderr and "Traceback" not in result.stderr
+    assert not (repo / ".simdilik").exists()

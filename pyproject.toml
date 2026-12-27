@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "simdilik"
-version = "0.2.0"
+version = "0.3.0"
 description = "Geçici kod susturmalarının bitiş tarihlerini izle."
 readme = "README.md"
 requires-python = ">=3.11"
